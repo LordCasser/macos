@@ -166,6 +166,8 @@ def build(out, cfg):
         + fields(uuid.UUID(layout["container"]).bytes)
         + ";",
         "constexpr uint8_t storeGuid[]=" + fields(uuid.UUID(guid).bytes_le) + ";",
+        f"constexpr uint64_t storeSectors={rel.SECTORS}ULL;",
+        f'constexpr char dataUuid[]="{rel.DATA}";',
         "constexpr Image volumes[]={",
     ]
     payload = bytearray()

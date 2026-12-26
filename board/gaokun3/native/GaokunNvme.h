@@ -2,6 +2,9 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#if GK3_SHARED_APFS
+#include "GaokunImages.h"
+#endif
 
 namespace GaokunNvme {
 // SC8280XP PCIe2A, Huawei Gaokun3.
@@ -64,7 +67,7 @@ inline bool mapRead(uint64_t base, uint64_t capacity, uint64_t block, uint64_t c
 
 #if GK3_SHARED_APFS
 // Size belongs to the validated shared image, independent of GPT order and disk size.
-constexpr uint64_t kSharedImageSectors=265562112;
+constexpr uint64_t kSharedImageSectors=GkImages::storeSectors;
 bool sharedMutable(uint64_t base,uint64_t lba,uint64_t count);
 inline bool espRange(const Report &r,uint64_t lba,uint64_t count) {
     using namespace Log;
@@ -496,7 +499,7 @@ const char *readController(Bus &bus, Report &r) {
     r.admin = queueLayout(r);
     if (r.identify) {
         if (!r.temporary || r.mapped != 0x3de00000 || r.command != 6 ||
-            r.cc != 0x460001 || r.csts != 1 || r.version != 0x10300 ||
+            r.cc != 0x460001 || r.csts != 1 || r.version < 0x10000 ||
             (r.capHi & 0xf002fU) != 0x20 || (r.capLo & 0xffff) < 15 ||
             strcmp(r.admin, "configured") || r.aqa != 0x10001) return "profile";
         return bus.runIdentify(r);
@@ -595,7 +598,7 @@ const char *probe(Bus &bus, Report &r, Bus *dbi = nullptr) {
     r.id = bus.read(0);
     if (!(r.id & 0xffffU) || (r.id & 0xffffU) == 0xffffU) return "absent";
     r.classCode = bus.read(8) >> 8;
-    if (r.id!=0x1001126f || r.classCode != 0x010802) return "class";
+    if (r.classCode != 0x010802) return "class";
     r.bar = bus.read(0x10);
     const uint32_t kind = r.bar & 7U;
     if ((kind != 0 && kind != 4) || (kind == 4 && bus.read(0x14))) return "bar-type";

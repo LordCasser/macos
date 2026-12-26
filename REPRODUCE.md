@@ -147,7 +147,7 @@ python3 tools/build_kernel.py --skip-wifi
 python3 tools/build_kernel.py --package-only
 ```
 
-**已知前置（从干净 clone 必读）**：`make kernel` 的 `rebuild.configure()` 还会读取 `.build/26C62/layout.json`（共享 APFS 卷 UUID 与容量，见第 2 节）并校验三个 trustcache/解压内核缓存；只提供 IPSW 文件路径并不会自动生成 `layout.json` 与 `Shared.raw`。首次从零构建必须先按第 2 节手工生成这两个文件（目前仓库未附带自动生成脚本）。
+**已知前置（从干净 clone 必读）**：`make kernel` 的 `rebuild.configure()` 还会读取 `.build/26C62/layout.json`（共享 APFS 卷 UUID 与容量，见第 2 节）并校验三个 trustcache/解压内核缓存；首次从零构建可以使用 `tools/make_shared_apfs.py` 自动生成 `Shared.raw` 与 `.build/26C62/layout.json`（免 `sudo`），也支持先通过外置 USB-C 存储无损试用而无需改动内置 NVMe 分区表，详见 [`docs/USB-TRIAL-BOOT.md`](docs/USB-TRIAL-BOOT.md)。
 
 ### 组装 `p5`（`MAC27EFI`）目录
 

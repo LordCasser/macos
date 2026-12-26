@@ -138,8 +138,8 @@ public:
 
     const GaokunNvme::Report &reportSnapshot() const;
 
-    template <typename Bus>
-    const char *serve(GaokunNvme::Queue<Bus> &q, uint32_t &requests,
+    template <typename QueueT>
+    const char *serve(QueueT &q, uint32_t &requests,
                       uint64_t &readBytes, uint64_t &writeBytes) {
         const char *failure = nullptr;
         for (;;) {

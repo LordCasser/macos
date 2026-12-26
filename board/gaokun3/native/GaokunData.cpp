@@ -48,12 +48,20 @@ extern "C" const uint8_t *gaokun_osk_item(unsigned index,size_t *size) {
 }
 #endif
 
+#include "GaokunImages.h"
 extern "C" int gaokun_wait_boot_media(const char *,unsigned);
 extern "C" bool gaokun_data_provider(IOService *);
 extern "C" int native_ram_block_volume_seed(const char *,dev_t *,char *,size_t,uint64_t *,uint64_t *,uint8_t *);
 extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t capacity,
                                              uint64_t *base,uint64_t *length,uint8_t *digest) {
-    if (!uuid || strcmp(uuid,"E7B1C4A2-8280-4A01-9D3E-6A0C00160001") ||
+#if GK3_SHARED_APFS
+    constexpr const char *kDataUuid = GkImages::dataUuid;
+    constexpr uint64_t kMaxDataBytes = GkImages::storeSectors * 512ULL;
+#else
+    constexpr const char *kDataUuid = "E7B1C4A2-8280-4A01-9D3E-6A0C00160001";
+    constexpr uint64_t kMaxDataBytes = 32ULL << 30;
+#endif
+    if (!uuid || strcmp(uuid,kDataUuid) ||
         !device || !path || capacity<7 || !base || !length || !digest) return 0;
     *device=NODEV;
     *base=*length=0;
@@ -79,7 +87,7 @@ extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char 
         auto *sz=OSDynamicCast(OSNumber,m->getProperty("Size"));
         if (!name || !name->getLength() || name->getLength()>capacity-6 ||
             !ma || !mi || ma->unsigned64BitValue()>255 || mi->unsigned64BitValue()>0xffffff ||
-            !sz || !sz->unsigned64BitValue() || sz->unsigned64BitValue()>(GK3_SHARED_APFS ? 265562112ULL*512 : 32ULL<<30) ||
+            !sz || !sz->unsigned64BitValue() || sz->unsigned64BitValue()>kMaxDataBytes ||
             (sz->unsigned64BitValue() & 4095)) continue;
         IOService *v=m;
         for (unsigned i=0;v && i<64;++i,v=v->getProvider()) {

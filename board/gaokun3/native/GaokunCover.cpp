@@ -811,6 +811,10 @@ static bool extPortIdle(void *ctx) {
     return c!=UINT32_MAX && s!=UINT32_MAX && !(c&3u) && (s&1u) && !(s&(1u<<11));
 }
 
+#if GK3_SHARED_APFS
+extern "C" int gaokun_usb_store_owned_port(void);
+#endif
+
 static void publishExternalUsbC() {
     if(!gkusb::mpCoherentActive() || !option("gaokun-usbc",1)) return;
     (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOSCSIArchitectureModelFamily");
@@ -830,6 +834,12 @@ static void publishExternalUsbC() {
 
     for(unsigned idx=0;idx<2;++idx) {
         const gkusb::Port &pt=*ports[idx];
+#if GK3_SHARED_APFS
+        if(gaokun_usb_store_owned_port()==static_cast<int>(idx)) {
+            pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=usb-store ",pt.name));
+            continue;
+        }
+#endif
         unsigned cmask=0;
         if(!clkView.clocked(pt,cmask)) {
             pos+=size_t(snprintf(summary+pos,sizeof(summary)-pos,"%s=off(%x) ",pt.name,cmask));
