@@ -97,9 +97,16 @@ constexpr uint32_t kTxFifoWcMask   = 0x0fffffffu;
 constexpr uint32_t kRfrDisable     = 0x80000002u; // Deassert RFR (pause peer TX)
 constexpr uint32_t kRfrAuto        = 0x00000000u; // Hardware auto-RFR flow control
 
-// 4-byte little-endian FIFO packing (8 bits per byte, 4 bytes per 32-bit word).
-constexpr uint32_t kPack4x8Cfg0    = 0x0000f80fu; // vec0: start=0 len=7; vec1: start=8 len=7
-constexpr uint32_t kPack4x8Cfg1    = 0x000f81f0u; // vec2: start=16 len=7; vec3: start=24 len=7 stop=1
+// 4-byte little-endian FIFO packing (gaokun3/linux qcom-geni-se.c:geni_se_config_packing
+// with bpw=8, pack_words=4, msb_to_lsb=false -> start=0/8/16/24, dir=0, len-1=7).
+constexpr uint32_t packVectorLsb(unsigned startBit, unsigned lenMinus1, bool stop) {
+    return ((startBit & 0x1fu) << 5) | ((lenMinus1 & 0x7u) << 1) | (stop ? 1u : 0u);
+}
+constexpr uint32_t kPack4x8Cfg0 =
+    packVectorLsb(0u, 7u, false) | (packVectorLsb(8u, 7u, false) << 10);
+constexpr uint32_t kPack4x8Cfg1 =
+    packVectorLsb(16u, 7u, false) | (packVectorLsb(24u, 7u, true) << 10);
+static_assert(kPack4x8Cfg0 == 0x0004380eu && kPack4x8Cfg1 == 0x000c3e0eu);
 constexpr uint32_t kClkEnableBit   = 1u << 0;
 constexpr uint32_t kClkDivShift    = 4u;
 constexpr uint32_t kClkDivMask     = 0xfffu;
@@ -178,6 +185,10 @@ public:
         bus_.write(kSIrqEn, 0u);
         bus_.write(kMIrqClear, 0xffffffffu);
         bus_.write(kSIrqClear, 0xffffffffu);
+        // Latch local M/S completion & error status for polling (matches GaokunGeniSpi).
+        // SE_IRQ_EN stays masked (0) so zero GIC IRQs are delivered.
+        bus_.write(kMIrqEn, kMIrqCmdDone | kMIrqCancelDone | kMIrqAbortDone | kMIrqErrors);
+        bus_.write(kSIrqEn, kSIrqCancelDone | kSIrqAbortDone | kSIrqRxBreak);
 
         // Configure 8N1 UART with hardware CTS/RTS flow control and 4B FIFO packing.
         bus_.write(kLoopback, 0u);
@@ -270,6 +281,10 @@ public:
             while (rxBufPos_ < rxBufLen_ && got < len) {
                 out[got++] = rxBuf_[rxBufPos_++];
             }
+            if (rxBufPos_ == rxBufLen_) {
+                rxBufPos_ = 0u;
+                rxBufLen_ = 0u;
+            }
             if (got == len) return true;
 
             const uint32_t sirq = bus_.read(kSIrqStatus);
@@ -300,10 +315,6 @@ public:
                     }
                 }
                 if (got == len) break;
-            }
-            if (rxBufPos_ == rxBufLen_) {
-                rxBufPos_ = 0u;
-                rxBufLen_ = 0u;
             }
         }
         return got == len;
