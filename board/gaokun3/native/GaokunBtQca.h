@@ -50,17 +50,91 @@ constexpr uint16_t kHciOpReadBdAddr     = 0x1009U;
 constexpr uint16_t kEdlPatchCmdOpcode   = 0xFC00U;
 constexpr uint16_t kEdlSetBaudOpcode    = 0xFC48U;
 
-// QCA EDL Subcommands & Events
+// QCA EDL Subcommands & Events (gaokun3-linux fc0dc32e1 btqca.h)
 constexpr uint8_t kEdlPatchVerReqCmd    = 0x19U;
 constexpr uint8_t kEdlPatchTlvReqCmd    = 0x1EU;
 constexpr uint8_t kEdlGetBuildInfoCmd   = 0x20U;
+constexpr uint8_t kEdlGetBidReqCmd      = 0x23U;
 constexpr uint8_t kEdlVendorEventCode   = 0xFFU;
 constexpr uint8_t kEdlCmdCompleteEvt    = 0x0EU;
+constexpr uint8_t kEdlCmdReqResEvt      = 0x00U;
 constexpr uint8_t kEdlPatchVerResEvt    = 0x19U;
 constexpr uint8_t kEdlTlvDnldResEvt     = 0x04U;
 constexpr uint8_t kEdlSetBaudRspEvt     = 0x92U;
 
+constexpr uint16_t kEdlTagIdBdAddr      = 2U;
+constexpr uint16_t kEdlTagIdHci         = 17U;
+constexpr uint16_t kEdlTagIdDeepSleep   = 27U;
+
 constexpr size_t  kMaxTlvSegmentBytes   = 243U;
+constexpr size_t  kTlvHdrBytes          = 4U;
+constexpr size_t  kTlvPatchHdrBytes     = 24U;
+constexpr size_t  kTlvNvmTagHdrBytes    = 12U;
+
+enum class TlvDownloadMode : uint8_t {
+    SkipNone  = 0U,
+    SkipVse   = 1U,
+    SkipCc    = 2U,
+    SkipVseCc = 3U,
+};
+
+enum class TlvImageType : uint8_t {
+    Patch = 1U,
+    Nvm   = 2U,
+};
+
+// Patch WCN6855 NVM tags in place per gaokun3-linux btqca.c:qca_tlv_check_data().
+// Enables IBS (EDL_TAG_ID_HCI data[0] |= 0x80), sets operating UART baud code
+// at data[1] (soc_type >= QCA_WCN3991), and enables deep sleep (tag 27).
+inline bool patchWcn6855NvmTags(uint8_t *image, size_t imageBytes, uint8_t qcaBaudCode) {
+    if (!image || imageBytes < kTlvHdrBytes || qcaBaudCode > kQcaBaud3200000) return false;
+    auto le16 = [](const uint8_t *p) -> uint16_t {
+        return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+    };
+    auto le32 = [](const uint8_t *p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+               (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+
+    size_t hdrOff = 0U;
+    uint32_t typeLen = le32(image + hdrOff);
+    uint8_t type = uint8_t(typeLen & 0xffU);
+    uint32_t length = typeLen >> 8;
+
+    // Multi-set NVM containers wrap the first tag table inside a type-4 header.
+    if (type == 4U) {
+        if (imageBytes < 2U * kTlvHdrBytes) return false;
+        hdrOff += kTlvHdrBytes;
+        typeLen = le32(image + hdrOff);
+        type = uint8_t(typeLen & 0xffU);
+        length = typeLen >> 8;
+    }
+
+    if (type != 2U) return true;
+    const size_t dataOff = hdrOff + kTlvHdrBytes;
+    if (length > imageBytes - dataOff) return false;
+
+    uint8_t *data = image + dataOff;
+    size_t idx = 0U;
+    while (idx + kTlvNvmTagHdrBytes <= length) {
+        const uint16_t tagId = le16(data + idx);
+        const uint16_t tagLen = le16(data + idx + 2U);
+        if (tagLen > length - idx - kTlvNvmTagHdrBytes) return false;
+        uint8_t *tagData = data + idx + kTlvNvmTagHdrBytes;
+        if (tagId == kEdlTagIdBdAddr) {
+            if (tagLen != 6U) return false;
+        } else if (tagId == kEdlTagIdHci) {
+            if (tagLen < 3U) return false;
+            tagData[0] |= 0x80U;        // enable controller IBS
+            tagData[1] = qcaBaudCode;   // WCN6855 (>= WCN3991) UART baud index
+        } else if (tagId == kEdlTagIdDeepSleep) {
+            if (tagLen < 1U) return false;
+            tagData[0] |= 0x01U;        // enable deep sleep
+        }
+        idx += kTlvNvmTagHdrBytes + tagLen;
+    }
+    return true;
+}
 
 // Bluetooth HIDP (HID Profile over L2CAP) constants for keyboard/mouse coexistence
 constexpr uint16_t kHidpPsmControl      = 0x0011U;
@@ -131,6 +205,16 @@ struct QcaSocVersion {
     uint16_t patchVer = 0;
     uint16_t romVer = 0;
     uint32_t socId = 0;
+
+    // gaokun3-linux btqca.c:qca_uart_setup(): ROM version byte for hpbtfw%02x.tlv.
+    uint8_t romVersion() const {
+        return uint8_t(((romVer & 0x0f00U) >> 4) | (romVer & 0x000fU));
+    }
+
+    // gaokun3-linux btqca.c:qca_get_nvm_name_by_board(): GlobalFoundries variant ("g").
+    bool isGlobalFoundries() const {
+        return (socId & 0x0000ff00U) == 0x00001200U;
+    }
 };
 
 enum class BtStatus : int {
@@ -185,7 +269,39 @@ public:
         return BtStatus::Ok;
     }
 
+    // Query WCN6855 board ID (EDL_GET_BID_REQ_CMD = 0x23) for NVM selection
+    // per gaokun3-linux btqca.c:qca_read_fw_board_id().
+    BtStatus readBoardId(uint16_t &outBoardId) {
+        outBoardId = 0U;
+        const uint8_t cmd[5] = {
+            kH4Command,
+            uint8_t(kEdlPatchCmdOpcode & 0xffU),
+            uint8_t(kEdlPatchCmdOpcode >> 8),
+            1U,
+            kEdlGetBidReqCmd,
+        };
+        if (!sendH4(cmd, sizeof(cmd))) return BtStatus::UartError;
+
+        uint8_t hdr[3]{};
+        if (!readH4EventHeader(hdr)) return BtStatus::UartError;
+        if (hdr[1] != kEdlCmdCompleteEvt || hdr[2] < 8U || hdr[2] > 32U) {
+            return BtStatus::BadResponse;
+        }
+        uint8_t body[32]{};
+        if (!uart_.readBytes(body, hdr[2])) return BtStatus::UartError;
+        if (body[1] != cmd[1] || body[2] != cmd[2] ||
+            body[3] != kEdlCmdReqResEvt || body[4] != kEdlGetBidReqCmd) {
+            return BtStatus::BadResponse;
+        }
+        outBoardId = uint16_t((uint16_t(body[6]) << 8) | uint16_t(body[7]));
+        return BtStatus::Ok;
+    }
+
+    // Switch WCN6855 operating UART baud rate per gaokun3-linux hci_qca.c:
+    // qca_set_baudrate() and qca_set_speed(). Unlike WCN3990, WCN6855 does
+    // not emit a vendor baud-change event (0x92) after EDL_SET_BAUDRATE.
     BtStatus setOperatingBaud(uint32_t targetBaud, uint8_t qcaBaudCode) {
+        if (qcaBaudCode > kQcaBaud3200000) return BtStatus::InvalidArg;
         const uint8_t cmd[5] = {
             kH4Command,
             uint8_t(kEdlSetBaudOpcode & 0xffU),
@@ -195,19 +311,25 @@ public:
         };
         if (!sendH4(cmd, sizeof(cmd))) return BtStatus::UartError;
         if (!uart_.setBaud(targetBaud)) return BtStatus::BaudSwitchFailed;
-
-        // Controller replies with single-byte EDL_SET_BAUDRATE_RSP_EVT (0x92) at new baud.
-        uint8_t rsp = 0U;
-        if (!uart_.readBytes(&rsp, 1U) || rsp != kEdlSetBaudRspEvt) {
-            return BtStatus::BaudSwitchFailed;
-        }
         return BtStatus::Ok;
     }
 
-    // Download a QCA TLV firmware or NVM image in <= 243-byte EDL segments.
-    BtStatus downloadTlvImage(const uint8_t *image, size_t imageBytes, uint32_t &outSegments) {
+    // Download a WCN6855 TLV firmware patch or NVM image in <= 243-byte EDL
+    // segments per gaokun3-linux btqca.c:qca_tlv_check_data(),
+    // qca_download_firmware(), and qca_tlv_send_segment() (soc_type >= WCN3991).
+    BtStatus downloadTlvImage(const uint8_t *image, size_t imageBytes,
+                              uint32_t &outSegments,
+                              TlvImageType imageType = TlvImageType::Patch) {
         outSegments = 0U;
         if (!image || imageBytes == 0U) return BtStatus::InvalidArg;
+
+        TlvDownloadMode mode = TlvDownloadMode::SkipNone;
+        if (imageType == TlvImageType::Patch) {
+            if (imageBytes < kTlvHdrBytes + kTlvPatchHdrBytes) return BtStatus::InvalidArg;
+            const uint8_t rawMode = image[kTlvHdrBytes + 10U];
+            if (rawMode > uint8_t(TlvDownloadMode::SkipVseCc)) return BtStatus::InvalidArg;
+            mode = static_cast<TlvDownloadMode>(rawMode);
+        }
 
         size_t offset = 0U;
         uint8_t pkt[4U + 2U + kMaxTlvSegmentBytes]{};
@@ -224,16 +346,24 @@ public:
 
             if (!sendH4(pkt, 6U + seg)) return BtStatus::UartError;
 
-            // Wait for vendor event 0xFF with EDL_TVL_DNLD_RES_EVT (0x04) & status == 0.
-            uint8_t hdr[3]{};
-            if (!readH4EventHeader(hdr)) return BtStatus::UartError;
-            if (hdr[1] != kEdlVendorEventCode || hdr[2] < 2U || hdr[2] > 32U) {
-                return BtStatus::FirmwareRejected;
-            }
-            uint8_t body[32]{};
-            if (!uart_.readBytes(body, hdr[2])) return BtStatus::UartError;
-            if (body[0] != kEdlTlvDnldResEvt || body[1] != 0U) {
-                return BtStatus::FirmwareRejected;
+            // Final segment is always acknowledged regardless of download_mode.
+            const bool isLast = (rem == seg) || (seg < kMaxTlvSegmentBytes);
+            const bool skipEvt = !isLast &&
+                (mode == TlvDownloadMode::SkipVse || mode == TlvDownloadMode::SkipVseCc);
+            if (!skipEvt) {
+                // WCN6855 (>= WCN3991) sends Command Complete (0x0E) with
+                // ncmd + opcode(0xFC00) + edl_event_hdr{cresp=0x00, rtype=0x1E}.
+                uint8_t hdr[3]{};
+                if (!readH4EventHeader(hdr)) return BtStatus::UartError;
+                if (hdr[1] != kEdlCmdCompleteEvt || hdr[2] != 5U) {
+                    return BtStatus::FirmwareRejected;
+                }
+                uint8_t body[5]{};
+                if (!uart_.readBytes(body, sizeof(body))) return BtStatus::UartError;
+                if (body[1] != pkt[1] || body[2] != pkt[2] ||
+                    body[3] != kEdlCmdReqResEvt || body[4] != kEdlPatchTlvReqCmd) {
+                    return BtStatus::FirmwareRejected;
+                }
             }
             offset += seg;
             ++outSegments;
@@ -286,27 +416,34 @@ public:
         return true;
     }
 
+    // IBS must remain disabled during EDL download (hci_qca.c:QCA_IBS_DISABLED)
+    // and enabled only after NVM configuration and HCI Reset succeed.
+    void setIbsEnabled(bool enabled) { ibsEnabled_ = enabled; }
+    bool ibsEnabled() const { return ibsEnabled_; }
     IbsController &ibs() { return ibs_; }
 
 private:
     bool sendH4(const uint8_t *data, size_t len) {
-        const uint8_t wake = ibs_.prepareTx();
-        if (wake != 0U) {
-            if (!uart_.writeBytes(&wake, 1U)) return false;
-            uint8_t ack = 0U;
-            if (!uart_.readBytes(&ack, 1U)) return false;
-            (void)ibs_.onRxByte(ack);
-            if (ibs_.txState != IbsState::Awake) return false;
+        if (ibsEnabled_) {
+            const uint8_t wake = ibs_.prepareTx();
+            if (wake != 0U) {
+                if (!uart_.writeBytes(&wake, 1U)) return false;
+                uint8_t ack = 0U;
+                if (!uart_.readBytes(&ack, 1U)) return false;
+                (void)ibs_.onRxByte(ack);
+                if (ibs_.txState != IbsState::Awake) return false;
+            }
         }
         return uart_.writeBytes(data, len);
     }
 
     bool readH4EventHeader(uint8_t (&hdr)[3]) {
-        // Consume any interleaved IBS control bytes before the 0x04 H4 indicator.
+        // Consume any interleaved IBS control bytes only once IBS is active.
         for (unsigned guard = 0; guard < 16U; ++guard) {
             uint8_t b = 0U;
             if (!uart_.readBytes(&b, 1U)) return false;
-            if (b == kIbsSleepInd || b == kIbsWakeInd || b == kIbsWakeAck) {
+            if (ibsEnabled_ &&
+                (b == kIbsSleepInd || b == kIbsWakeInd || b == kIbsWakeAck)) {
                 const uint8_t reply = ibs_.onRxByte(b);
                 if (reply != 0U && !uart_.writeBytes(&reply, 1U)) return false;
                 continue;
@@ -320,6 +457,7 @@ private:
 
     UartTransport &uart_;
     IbsController ibs_{};
+    bool ibsEnabled_ = false;
 };
 
 } // namespace gaokun::bt
