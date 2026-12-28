@@ -68,6 +68,47 @@ def adapt(src):
     return code
 
 
+def adapt_net(src):
+    """Make APPLE80211_IOC_POWER (power=1) idempotent when the radio is already on.
+    Otherwise `nw_wifi_power(1)` unconditionally calls `clear_connection(NW_STA_IDLE)`,
+    dropping active associations or aborting in-flight auto-join scans on redundant
+    `setairportpower en0 on` / airportd power assertions.
+    """
+    old = (
+        '    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; '
+        'gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); '
+        'if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); '
+        'post_event(kEvPowerChanged, nullptr, 0); return 0; }'
+    )
+    new = (
+        '    case kPower: {\n'
+        '      uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;\n'
+        '      gUserJoin = true;\n'
+        '      const bool want = in[2] != 0;\n'
+        '      nw_wifi_status raw{}; nw_wifi_status_get(&raw);\n'
+        '      if (want && gPower && raw.state != NW_STA_OFF) {\n'
+        '        log(6, "wifi-net: power set 1 (already on, state=%u)", unsigned(raw.state));\n'
+        '        post_event(kEvPowerChanged, nullptr, 0);\n'
+        '        return 0;\n'
+        '      }\n'
+        '      gPower = want;\n'
+        '      log(6, "wifi-net: power set %u", in[2]);\n'
+        '      if (!gPower) disconnect_user();\n'
+        '      nw_wifi_power(gPower); sheng_wifi_wake();\n'
+        '      post_event(kEvPowerChanged, nullptr, 0); return 0;\n'
+        '    }'
+    )
+    require(src.count(old) == 1, "Tab S8 wifi-net kPower drift")
+    # Use the same Apple80211 notification as Tab S8's power ioctl.
+    # The poller already sees a powered, idle radio. Do not cycle it.
+    return (
+        src.replace(old, new)
+        + '\nextern "C" void gaokun_wifi_power_ready(void);\n'
+        + 'extern "C" void gaokun_wifi_power_ready(void) {\n'
+        + '  if (gIf) post_event(kEvPowerChanged, nullptr, 0);\n}\n'
+    )
+
+
 def objects(tree, out, cc, includes):
     archive = OUT / "libAth11kCore.a"
     report = json.loads((OUT / "ath11k.json").read_text())
@@ -99,12 +140,7 @@ def objects(tree, out, cc, includes):
         stack = pkg / "Gts8WifiStack.cpp"
         stack.write_text(adapt(stack.read_text()))
         net = pkg / "Gts8WifiNet.cpp"
-        # Use the same Apple80211 notification as Tab S8's power ioctl.
-        # The poller already sees a powered, idle radio. Do not cycle it.
-        with net.open("a") as f:
-            f.write('\nextern "C" void gaokun_wifi_power_ready(void);\n'
-                    'extern "C" void gaokun_wifi_power_ready(void) {\n'
-                    '  if (gIf) post_event(kEvPowerChanged, nullptr, 0);\n}\n')
+        net.write_text(adapt_net(net.read_text()))
         for src in [stack, net]:
             obj = out / (src.stem + ".o")
             cc(tree, src, obj, [*includes, f"-I{tmp}/linux/include", f"-ffile-prefix-map={tmp}=.",
