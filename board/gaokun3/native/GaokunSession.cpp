@@ -84,6 +84,7 @@ bool gaokun_input_init(void);
 void gaokun_bl_stats(char *,size_t);
 void gaokun_ec_stats(char *,size_t);
 void gaokun_btn_stats(char *,size_t);
+void gaokun_rtc_stats(char *,size_t);
 void gaokun_hid_stats(char *,size_t);
 void gaokun_cover_input_stats(char *,size_t);
 void gaokun_trackpad_stats(char *,size_t);
@@ -660,7 +661,7 @@ void run(void *,wait_result_t) {
         // Mixed mode adds COHR/COHA/COHP/COHS/COHT alongside two COH rows.
         // NMP, RGB565 latch/CPU handoff, DFQ, DRATE, DTS and DPU4.
         // DSIP, DFET and DTR on a user-requested rate transition.
-        static char rows[139][96]; // DSW, DE2, optional A2F/A2R/A2W, WCA, WSQ, A2O and MT
+        static char rows[140][96]; // DSW, DE2, optional A2F/A2R/A2W, WCA, WSQ, A2O, MT and RTC
         bzero(rows,sizeof(rows));
         auto *p=now.pid;
         snprintf(rows[0],96,GK3_RELEASE " root=%d storage=%u cache=%d/%d Data=%d/%d App=%d/%d",
@@ -697,6 +698,7 @@ void run(void *,wait_result_t) {
         gaokun_bl_stats(rows[count++],96);
         gaokun_ec_stats(rows[count++],96);
         gaokun_btn_stats(rows[count++],96);
+        gaokun_rtc_stats(rows[count++],96);
         if(gaokun_osk_mode) {
             char *row=rows[count++];
             int n=snprintf(row,96,"OSK mode=%u rc=%d changed=%u agent=%u assist=%u",
