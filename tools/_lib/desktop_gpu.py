@@ -459,7 +459,7 @@ static bool appTask() {
             "    if(status)return poison();\n"
             "    // g.lock keeps mappings live until this returns. A new alias or client\n"
             "    // since submission invalidates the optimization, never the full pass.\n"
-            "    const bool scoped=job.scoped && vm_->cacheIsolated() && gkcache::singleClient(vm_);\n"
+            "    const bool scoped=job.scoped && vm_->cacheScopedReady() && gkcache::singleClient(vm_);\n"
             "    if(vm_->acquireImported(scoped?job.handles:nullptr,job.count,\n"
             "            scoped && gkcache::knownOwners(gkcache::stats,jobs_)))return poison();\n"
             "    job={};return kIOReturnSuccess;\n}"
@@ -506,9 +506,15 @@ static bool appTask() {
             "        if(retired)status=retired;else ++stats_.references_retired;\n"
             "    }\n"
             "    if(status) {if(isolated){job={};return kIOReturnSuccess;}return poison();}\n"
-            "    const bool scoped=job.scoped && avm->cacheIsolated() && gkcache::singleClient(avm);\n"
+            "    const bool scoped=job.scoped && avm->cacheScopedReady() && gkcache::singleClient(avm);\n"
+            "    struct VmPins { const decltype(jobs_) &jobs; const NativeAdrenoVm *vm; const Job *retiring; };\n"
+            "    const VmPins vp{jobs_,avm,&job};\n"
+            "    const gkcache::PinLookup otherPins{&vp,[](const void *c,uint64_t h) {\n"
+            "        const auto &v=*static_cast<const VmPins *>(c);\n"
+            "        return gkcache::countVmJobPins(v.jobs,v.vm,h,v.retiring);\n"
+            "    }};\n"
             "    if(avm->acquireImported(scoped?job.handles:nullptr,job.count,\n"
-            "            scoped && gkcache::knownOwners(gkcache::stats,jobs_))) {\n"
+            "            scoped && gkcache::knownOwners(gkcache::stats,jobs_),otherPins)) {\n"
             "        if(isolated){job={};return kIOReturnSuccess;}\n"
             "        return poison();\n"
             "    }\n"
@@ -534,6 +540,17 @@ static bool appTask() {
         sub_body = sc[s_start:s_end]
         sub_body = sub_body.replace(sub_head_old, sub_head_new, 1)
         sub_body = sub_body.replace("vm_->", "avm->")
+        pm_anc = "    IOReturn status=avm->publishMapped(plan,scoped && gkcache::knownOwners(gkcache::stats,jobs_));"
+        require(sub_body.count(pm_anc) == 1, "Submit.cpp publishMapped anchor changed")
+        sub_body = sub_body.replace(pm_anc, (
+            "    struct VmPins { const decltype(jobs_) &jobs; const NativeAdrenoVm *vm; };\n"
+            "    const VmPins vp{jobs_,avm};\n"
+            "    const gkcache::PinLookup otherPins{&vp,[](const void *c,uint64_t h) {\n"
+            "        const auto &v=*static_cast<const VmPins *>(c);\n"
+            "        return gkcache::countVmJobPins(v.jobs,v.vm,h);\n"
+            "    }};\n"
+            "    IOReturn status=avm->publishMapped(plan,scoped && gkcache::knownOwners(gkcache::stats,jobs_),otherPins);"
+        ), 1)
         # Before ring_->submitFramed, switch table to avm!
         rf_anc = "    status=ring_->submitFramed(words,word_count,&value);"
         require(sub_body.count(rf_anc) == 1, "Submit.cpp submitFramed anchor changed")
@@ -693,8 +710,8 @@ static bool appTask() {
         end = h.rfind("};")
         adapter = ("    /* gk base-port adapters: A690 scoped-cache path stays off until its semantics are ported. */\n"
                    "    bool cacheIsolated() const; /* gk conservative cache-scope port: prepared index, no alias overlap, no io-coherent mode */\n"
-                   "    IOReturn publishMapped(const gkcache::Plan *,bool) {return publishMapped();}\n"
-                   "    IOReturn acquireImported(const uint64_t *h,size_t n,bool) {return acquireImported(h,n);}\n"
+                   "    IOReturn publishMapped(const gkcache::Plan *,bool,gkcache::PinLookup={}) {return publishMapped();}\n"
+                   "    IOReturn acquireImported(const uint64_t *h,size_t n,bool,gkcache::PinLookup={}) {return acquireImported(h,n);}\n"
                    "    /* gk compile-only stubs for A690 extensions not yet ported onto the A740 VM. */\n"
                    "    using PanelCheck=bool (*)(const NativeAdrenoMemory *);\n"
                    "    bool coherentOutput(uint64_t) const; /* migrated: defined in NativeAdrenoVm.cpp on the A740 model */\n"

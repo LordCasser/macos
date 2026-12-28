@@ -708,9 +708,10 @@ extern "C" bool gaokun_native_view(void) {
     return true;
 }
 extern "C" bool gaokun_descriptor_isolated(void) {
-    // Caller holds the publication lock. Never accept a shared VM alias.
+    // Caller holds the publication lock. Per-mapping isolation is checked on
+    // the specific display scanout mapping in panelWc/panelMapping/convert.
     auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
-    return s && s->vm.cacheIsolated() && gkcache::singleClient(&s->vm);
+    return s && s->vm.cacheScopedReady() && gkcache::singleClient(&s->vm);
 }
 namespace gkcache {
 // The publication lock serializes this check with waitOutside() and finish().
@@ -721,10 +722,11 @@ bool rotationReads(const void *vm,uint64_t handle) {
     if(!s || vm!=&s->vm || !handle || !gaokun::livePanel || !s->ring)return false;
     const auto &p=*gaokun::livePanel;
     return p.orderedScan && p.split && p.ubwcScanRequested && p.pendingHandle==handle &&
-           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()==p.job.seq &&
+           !p.job.armed && !p.job.input8 && p.job.seq && s->ring->lastSubmitted()>=p.job.seq &&
            !p.get(p.stop) && !p.get(p.stopping) && p.get(p.ubwcScan.flips) &&
            !p.get(p.ubwcScan.restores) && !p.get(p.ubwcScan.ubwcErrors) &&
-           gaokun::gaokun_live_valid() && gaokun_descriptor_isolated();
+           gaokun::gaokun_live_valid() && gaokun_descriptor_isolated() &&
+           s->vm.handleIsolated(handle);
 }
 static gkproof::Lease trial{};
 static gkproof::Handoff handoff{};

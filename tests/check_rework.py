@@ -51,7 +51,7 @@ def hosts(work):
     print("PASS gaokun_touch_latency_host", flush=True)
     for name in ("gaokun_isa_emu_host", "gaokun_trackpad_host", "gaokun_usb_store_host", "gaokun_usb_media_host",
                  "dcvs_host", "gaokun_dcvs_host", "gaokun_lid_standby_host", "gaokun_scan_fence_host", "gaokun_wifi_msi_host",
-                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_presenter_publish_host", "gaokun_nvme_probe_host", "slbounce_host"):
+                 "gaokun_wc_frame_host", "gaokun_vm_fastpath_host", "gaokun_presenter_publish_host", "gaokun_alias_isolation_host", "gaokun_nvme_probe_host", "slbounce_host"):
         c = name == "slbounce_host"
         source = ROOT / "tests" / (name + (".c" if c else ".cpp"))
         compiler = ["clang", "-std=c11"] if c else ["clang++", "-std=c++17"]
