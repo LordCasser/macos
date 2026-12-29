@@ -412,6 +412,9 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
                     livePanel->nativeView=livePanel->flow && flow>=2;
                     livePanel->softwareView=livePanel->flow && flow>=3;
                     livePanel->guardStream=livePanel->flow && flow>=4;
+                    unsigned postResizeArg=1u;
+                    GK_BOOT_ARG("gk-post-resize",&postResizeArg,sizeof(postResizeArg));
+                    livePanel->postResize=livePanel->guardStream && postResizeArg!=0u;
                     livePanel->blitRequested=livePanel->flow && flow>=5;
                     livePanel->preserveSeed=livePanel->flow && flow>=6;
                     /* gkh=8 is the M9 flow: GMEM binning + private color UBWC4 in the signed plugin. Keep the full flow ladder and
@@ -933,12 +936,14 @@ uint32_t checkPresent(void *vm,gkproof::Request request,uint64_t last,uint64_t s
                 return true;
             });
         const auto next=s->vm.nextHandle();
+        const bool targetMode=p.postResize && selected!=0;
         if(p.guardStream && why==gkproof::Eligible && stream.last) {
             if(request.fence!=stream.last+2)countGuard(RingGap);
-            if(next!=stream.water)countGuard(NewHandle);
+            if(targetMode ? !stream.hasTarget(selected) : (next!=stream.water))
+                countGuard(NewHandle);
         }
         const bool steady=!p.guardStream ||
-            stream.regular(now,request.fence,next,why==gkproof::Eligible);
+            stream.regular(now,request.fence,next,why==gkproof::Eligible,targetMode?selected:0);
         if(why==gkproof::Stale && !blocked)countGuard(old?OldProof:NoProof);
         if(why==gkproof::Eligible && !steady && trial.open(now)) {
             p.bump(p.guarded);

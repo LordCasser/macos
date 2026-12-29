@@ -338,6 +338,8 @@ static uint32_t gEpssRegs[0x4000 / 4] = {};
 static uint32_t gTsensRegs[0x200 / 4] = {};
 static uint64_t gNowNs = 1000ULL * 1000000ULL;
 static uint32_t gBootGkfq = 1u;
+static bool gHasBootFastRamp = false;
+static uint32_t gBootFastRamp = 1u;
 static uint32_t gCpuUser = 0, gCpuIdle = 0;
 static int gStep = 0;
 static unsigned gIoSleepCount = 0;
@@ -364,6 +366,10 @@ void *mock_perf_map(uint64_t pa, uint64_t) {
 
 bool PE_parse_boot_argn(const char *arg, void *out, int len) {
     if (!strcmp(arg, "gkfq") && len >= 4) { *(uint32_t *)out = gBootGkfq; return true; }
+    if (gHasBootFastRamp && !strcmp(arg, "gk-epss-fast") && len >= 4) {
+        *(uint32_t *)out = gBootFastRamp;
+        return true;
+    }
     return false;
 }
 
@@ -471,6 +477,8 @@ static void advanceScenario(bool viaWaitBlock) {
     if (gStep == 10) {
         assert(prop.find("tier=4") != std::string::npos);
         assert(prop.find("off=0") != std::string::npos);
+        assert(prop.find(gHasBootFastRamp && gBootFastRamp == 0u ? "fast=0" : "fast=1") != std::string::npos);
+        assert(prop.find("sb=2995200@6") != std::string::npos);
         gSawUnblankWakeToTier2 = true;
         gSawOffProperty0AfterWake = true;
         // Now trigger GPU-priority thermal yield: GPU Level 5 @ 58.0 C, low CPU flush!
@@ -589,6 +597,10 @@ static void initMockHardware() {
     setupDomain(0x0000u, kL3, 3, false);
     setupDomain(0x1000u, kLittle, 6, true);
     setupDomain(0x2000u, kBig, 6, true);
+    // Append a trailing single-core boost LUT row (core_count==1, mult=156 -> 2995200 kHz) at slot 6
+    // to verify read-only LUT telemetry (sb=2995200@6) without ever voting slot 6.
+    gEpssRegs[(0x2000u + 0x100u + 4u * 6u) / 4u] = (1u << 30) | (1u << 16) | 156u;
+    gEpssRegs[(0x2000u + 0x100u + 4u * 7u) / 4u] = (1u << 30) | (1u << 16) | 156u;
     // Simulate early boot racing GK3SMP before CPU 4 enables EPSS domain 2.
     gEpssRegs[0x2000u / 4u] = 0u;
     syncObservedFromVotes();
@@ -599,7 +611,11 @@ static void initMockHardware() {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--disable-fast")) {
+        gHasBootFastRamp = true;
+        gBootFastRamp = 0u;
+    }
     initMockHardware();
     gaokun_perf_start();
     assert(gWorkerFn != nullptr);
@@ -630,6 +646,7 @@ int main() {
                 work / "GaokunPerfTest.cpp", harness, "-o", exe,
             ], check=True)
             subprocess.run([exe], check=True)
+            subprocess.run([exe, "--disable-fast"], check=True)
 
 
 if __name__ == "__main__":

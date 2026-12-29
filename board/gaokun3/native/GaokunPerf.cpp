@@ -206,10 +206,14 @@ void run(void *,wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
-    IOLog("GK3EPSS: original kHz=%u/%u L3=%u per-core=%x G0=%u/%u G3=%u/%u G4=%u/%u G5=%u/%u\n",
+    unsigned fastRampArg=1u;
+    GK_BOOT_ARG("gk-epss-fast",&fastRampArg,sizeof(fastRampArg));
+    const bool fastRamp=(fastRampArg!=0u);
+    IOLog("GK3EPSS: original kHz=%u/%u L3=%u per-core=%x G0=%u/%u G3=%u/%u G4=%u/%u G5=%u/%u fast=%u sboost=%u@%u/%u@%u\n",
         little.level[little.original[0]],big.level[big.original[0]],l3.level[l3.original[0]],load(perCpu),
         ladder.gear[0].eKHz,ladder.gear[0].pKHz,ladder.gear[3].eKHz,ladder.gear[3].pKHz,
-        ladder.gear[4].eKHz,ladder.gear[4].pKHz,ladder.gear[5].eKHz,ladder.gear[5].pKHz);
+        ladder.gear[4].eKHz,ladder.gear[4].pKHz,ladder.gear[5].eKHz,ladder.gear[5].pKHz,
+        fastRamp?1u:0u,little.singleBoostKHz,little.singleBoostSlot,big.singleBoostKHz,big.singleBoostSlot);
     bool changed=false;
     unsigned selectedE=UINT32_MAX,selectedP=UINT32_MAX,selectedL=UINT32_MAX;
     const bool staticPin=(load(epssPolicyMode)==2u);
@@ -217,6 +221,7 @@ void run(void *,wait_result_t) {
     PE_parse_boot_argn("gkfq-split",&splitArg,sizeof(splitArg));
     const bool splitWanted=(splitArg!=0u);
     gkepss::Governor gov{};
+    gov.fastInteractiveRamp=fastRamp;
     gkepss::CpuSampler cpuSampler{};
     gkepss::ClusterBusySampler clusterSampler{};
     uint64_t prevRawFrames=load(frameCount);
@@ -344,15 +349,16 @@ void run(void *,wait_result_t) {
             publishPending=false;
             nextPropMs=tMs+2000ULL;
             if (auto *plat=IOService::getPlatform()) {
-                char info[224];
+                char info[256];
                 snprintf(info,sizeof info,
-                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u pth=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u sw=%u wakes=%u",
+                         "mode=%u tier=%u ep=%u/%u cap=%u yld=%u lmh=%u pth=%u req=%u/%u obs=%u/%u L3=%u temp=%u/%u busy=%u epb=%u/%u off=%u sw=%u wakes=%u fast=%u sb=%u@%u",
                          dec.mode,dec.tier,dec.eTier,dec.pTier,dec.thermalCap,dec.gpuYield?1u:0u,dec.lmhLimited?1u:0u,
                          dec.pClusterThrottled?1u:0u,
                          load(requested[0]),load(requested[1]),
                          load(observed[0]),load(observed[1]),load(cacheKHz),
                          temp,gpuTemp,curBusy,cSample.eAvgPermille,cSample.pMaxCorePermille,
-                         panelOff?1u:0u,load(epssSwitches),load(epssWakes));
+                         panelOff?1u:0u,load(epssSwitches),load(epssWakes),
+                         fastRamp?1u:0u,big.singleBoostKHz,big.singleBoostSlot);
                 if (auto *s=OSString::withCString(info)) {
                     plat->setProperty("GaokunEpss",s);
                     s->release();
