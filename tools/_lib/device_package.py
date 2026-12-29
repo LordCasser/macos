@@ -175,7 +175,8 @@ SMART_CHG = "gk-smart-chg"
 HID_SENSORS = "gaokun-hid-sensors"
 TOUCH_IDLE = "gk-touch-idle"
 SLPI_OPT = "gk-slpi"
-EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+DYNAMIC_ISLAND = "gk-di"
+EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, DYNAMIC_ISLAND, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -680,6 +681,49 @@ def validate_gpu_options(selected, kernel):
     if ifpc:
         require(b"gk-ifpc\0" in image and b"GMU IFPC active" in image,
                 "selected image lacks A690 GMU IFPC support")
+
+
+def validate_dynamic_island_options(selected, kernel):
+    """Check opt-in on-demand Dynamic Island bindfs overlay support in the payload."""
+    if selected.get(DYNAMIC_ISLAND) != "1":
+        return
+    image = kernel.read_bytes()
+    require(
+        b"gk-di\0" in image
+        and b"GK3DI on=1 stage=%d rc=%d\n" in image
+        and b"GK3DI on=%d stage=%d rc=%d lc=%d\0" in image
+        and b"gaokun_dynamic_island\0" in image
+        and b"com.apple.MenuBarAgent\0" in image
+        and b"com.apple.xpc.proxy\0" in image,
+        "selected image lacks on-demand Dynamic Island overlay support",
+    )
+
+
+def stage_dynamic_island_trust(folder, module_source):
+    """Append a validated MenuBarAgent.module onto the candidate's trustcache sidecar.
+
+    Leaves Desktop.trustcache, Keyboard.trustcache, Wifi.trustcache, and the
+    default package directory completely untouched so default builds stay
+    bit-identical.
+    """
+    import dynamic_island as di
+
+    mod_path = di.resolve_module_path(Path(module_source))
+    module_bytes = mod_path.read_bytes()
+    _, cdhashes = di.parse_trust_module(module_bytes)
+    base = next(
+        (folder / name for name in ("Wifi.trustcache", osk.TRUST, "Desktop.trustcache")
+         if (folder / name).is_file()),
+        None,
+    )
+    require(base is not None, "candidate lacks a base trustcache")
+    merged = di.append_module_to_trustcache(base.read_bytes(), module_bytes)
+    dest = folder / di.TRUST_NAME
+    tmp = dest.with_suffix(".new")
+    tmp.write_bytes(merged)
+    tmp.replace(dest)
+    print(f"Staged {dest} ({base.name} + {mod_path.name}, cdhash={','.join(cdhashes)})")
+    return dest
 
 
 def requires_mp_probe(selected):
@@ -1408,4 +1452,13 @@ def package(*, installed=False, reference=None):
 
 
 if __name__ == "__main__":
-    package()
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reference", default=None)
+    ap.add_argument("--dynamic-island", type=Path, default=None,
+                    help="opt-in MenuBarAgent.module or directory from build_dynamic_island.py")
+    cli = ap.parse_args()
+    dest, _ = package(reference=cli.reference)
+    if cli.dynamic_island is not None:
+        stage_dynamic_island_trust(OUT / dest.name, cli.dynamic_island)

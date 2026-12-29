@@ -147,6 +147,8 @@ def main() -> None:
                     help="SlpiTrial.efi from build_adsp_efi.py --slpi-only for an internal RW2 SLPI-only boot")
     ap.add_argument("--microphone", action="store_true",
                     help="enable the separate GaokunMic HAL endpoint on the internal speaker entry")
+    ap.add_argument("--dynamic-island", type=Path, default=None,
+                    help="opt-in MenuBarAgent.module or directory (from build_dynamic_island.py) to append to the exported trustcache")
     args = ap.parse_args()
     if args.speaker_efi and args.slpi_efi:
         ap.error("--speaker-efi and --slpi-efi are mutually exclusive (combine both in AdspTrial.efi via --slpi-firmware)")
@@ -197,6 +199,8 @@ def main() -> None:
         device_package.validate_usb_options(opts, root / device_package.D31)
         device_package.validate_gpu_options(opts, root / device_package.D31)
         device_package.validate_video_options(opts, root / device_package.D31)
+        if opts.get(getattr(device_package, "DYNAMIC_ISLAND", "gk-di")) == "1":
+            device_package.validate_dynamic_island_options(opts, root / device_package.D31)
         if opts.get(device_package.HANDOFF_RETRY) == "8":
             require(opts.get(device_package.LIVE_WAKE) == "1", "gkh=8 requires gkl=1 (M9 GMEM plugin)")
         body = device_package.menu(release, single=True, flags=args.boot_args)
@@ -210,6 +214,31 @@ def main() -> None:
             ["Drivers/Gaokun3SlBounce.efi", "Drivers/DarwinBoot.efi"], "unexpected driver order")
 
     trust = device_package.service_trust(device_package.OUT / name, opts) if args.boot_args else None
+    di_trust_bytes = None
+    di_enabled = opts.get(getattr(device_package, "DYNAMIC_ISLAND", "gk-di")) == "1"
+    if args.dynamic_island is not None or di_enabled:
+        import dynamic_island as di  # noqa: E402
+
+        base_trust_path = trust if trust is not None else (root / (device_package.D31 + ".trustcache"))
+        require(base_trust_path.is_file(), f"missing base trustcache: {base_trust_path}")
+        if args.dynamic_island is not None:
+            mod_path = di.resolve_module_path(args.dynamic_island)
+            di_trust_bytes = di.append_module_to_trustcache(base_trust_path.read_bytes(), mod_path.read_bytes())
+        else:
+            staged = device_package.OUT / name / di.TRUST_NAME
+            require(
+                staged.is_file(),
+                "gk-di=1 requires --dynamic-island <module-or-dir> (or a candidate built with --dynamic-island)",
+            )
+            base_mods = di.parse_trustcache_bundle(base_trust_path.read_bytes())
+            staged_bytes = staged.read_bytes()
+            staged_mods = di.parse_trustcache_bundle(staged_bytes)
+            require(
+                len(staged_mods) == len(base_mods) + 1 and staged_mods[:-1] == base_mods,
+                f"{di.TRUST_NAME} does not match selected trustcache {base_trust_path.name}; pass --dynamic-island",
+            )
+            di.parse_trust_module(staged_mods[-1])
+            di_trust_bytes = staged_bytes
     flags = entry["args"].split()
     firmware = wifi_firmware(flags, args.wifi_fw)
     part = None
@@ -257,7 +286,11 @@ def main() -> None:
         shutil.copyfile(path, dst)
     if args.boot_args:
         (out / menu_path).write_bytes(body)
-    if trust is not None:
+    if di_trust_bytes is not None:
+        dst_trust = out / (device_package.D31 + ".trustcache")
+        dst_trust.parent.mkdir(parents=True, exist_ok=True)
+        dst_trust.write_bytes(di_trust_bytes)
+    elif trust is not None:
         copy_file(trust, out / (device_package.D31 + ".trustcache"))
     adt_out = out / (device_package.D31 + ".adt")
     if "gk8=2" in flags:

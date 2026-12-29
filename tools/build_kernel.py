@@ -42,9 +42,18 @@ def main() -> None:
                     help="build a separate 26C62 AKS development candidate without deploying it")
     ap.add_argument("--assertions", action="store_true",
                     help="keep XNU MACH_ASSERT, proc_ref_debug, and IOASSERT enabled (diagnostic DEVELOPMENT build)")
+    ap.add_argument("--dynamic-island", type=Path, default=None,
+                    help="opt-in MenuBarAgent.module (or .build/dynamic-island dir) to append to DynamicIsland.trustcache")
     args = ap.parse_args()
+    if args.dynamic_island is not None:
+        import dynamic_island as di
+
+        mod_path = di.resolve_module_path(args.dynamic_island)
+        di.parse_trust_module(mod_path.read_bytes())
     if args.assertions and args.package_only:
         ap.error("--assertions requires building the kernel")
+    if args.dynamic_island is not None and (args.system_keychain or args.assertions):
+        ap.error("--dynamic-island is not combined with --system-keychain or --assertions")
     if args.system_keychain and (args.package_only or args.variant not in (None, "stable")
                                  or os.environ.get("GK3_OS", "26C62") != "26C62"):
         ap.error("--system-keychain requires a full stable 26C62 build")
@@ -69,7 +78,8 @@ def main() -> None:
             _run_lib("device.py", *dev_args)
             return
         _run_lib("device.py", *dev_args)
-    _run_lib("device_package.py")
+    pkg_args = ["--dynamic-island", str(args.dynamic_island)] if args.dynamic_island is not None else []
+    _run_lib("device_package.py", *pkg_args)
 
 
 if __name__ == "__main__":

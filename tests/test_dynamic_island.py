@@ -1,0 +1,1002 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Offline unit and ASan/UBSan kernel-logic tests for on-demand Dynamic Island."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/_lib"))
+sys.path.insert(0, str(ROOT / "tools"))
+
+import dynamic_island as di  # noqa: E402
+import esp_export  # noqa: E402
+
+PATCH = ROOT / "board/gaokun3/patches/xnu/dynamic-island-overlay.patch"
+DEVICE = ROOT / "tools/_lib/device.py"
+TRUST_APPEND = ROOT / ".build/src/UniXNU/scripts/trust-append-module.py"
+XNU_FEED_ROOT_CANDIDATES = (
+    ROOT / ".build/gaokun3/feeds/xnu-3199e8bc",
+    ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/feeds/xnu-3199e8bc",
+)
+XNU_PATCHLIST_CANDIDATES = (
+    ROOT / ".build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/xnu-patches.list",
+    ROOT.parents[1] / "gaokun3-macos/.build/gaokun3/gaokun3/macos-27.3-26C62/gaokun3_macos/xnu-patches.list",
+)
+
+
+def _make_synthetic_arm64e(size: int = 0x1C0000, *, subtype: int = 2, patched: bool = False) -> bytearray:
+    buf = bytearray(size)
+    # 64-bit little-endian Mach-O header (MH_EXECUTE, arm64e, 0 load commands)
+    struct.pack_into("<6I", buf, 0, di.MH_MAGIC_64, di.CPU_TYPE_ARM64, 0x80000000 | subtype, 2, 0, 0)
+    for site in di.PATCH_SITES:
+        if site.offset + 4 <= size:
+            word = site.patched if patched else site.original
+            struct.pack_into("<I", buf, site.offset, word)
+    return buf
+
+
+def _make_fat32(slices: list[tuple[int, int, bytes]]) -> bytes:
+    align = 14
+    page = 1 << align
+    cursor = page
+    entries = []
+    chunks = []
+    for cputype, cpusubtype, payload in slices:
+        entries.append((cputype, cpusubtype, cursor, len(payload), align))
+        chunks.append((cursor, payload))
+        cursor = (cursor + len(payload) + page - 1) & ~(page - 1)
+    out = bytearray(cursor)
+    struct.pack_into(">II", out, 0, di.FAT_MAGIC, len(entries))
+    for i, ent in enumerate(entries):
+        struct.pack_into(">IIIII", out, 8 + i * 20, *ent)
+    for off, payload in chunks:
+        out[off : off + len(payload)] = payload
+    return bytes(out)
+
+
+def _make_fat64(slices: list[tuple[int, int, bytes]]) -> bytes:
+    align = 14
+    page = 1 << align
+    cursor = page
+    entries = []
+    chunks = []
+    for cputype, cpusubtype, payload in slices:
+        entries.append((cputype, cpusubtype, cursor, len(payload), align, 0))
+        chunks.append((cursor, payload))
+        cursor = (cursor + len(payload) + page - 1) & ~(page - 1)
+    out = bytearray(cursor)
+    struct.pack_into(">II", out, 0, di.FAT_MAGIC_64, len(entries))
+    for i, ent in enumerate(entries):
+        struct.pack_into(">IIQQII", out, 8 + i * 32, *ent)
+    for off, payload in chunks:
+        out[off : off + len(payload)] = payload
+    return bytes(out)
+
+
+def _make_minimal_trustcache(modules: list[bytes]) -> bytes:
+    cursor = 4 * (len(modules) + 1)
+    offsets = []
+    for m in modules:
+        offsets.append(cursor)
+        cursor += len(m)
+    return struct.pack(f"<{len(modules) + 1}I", len(modules), *offsets) + b"".join(modules)
+
+
+def _extract_added_c_from_patch() -> str:
+    """Extract the exact C function/sysctl definitions from dynamic-island-overlay.patch."""
+    lines = PATCH.read_text().splitlines()
+    blocks: list[str] = []
+    collecting = False
+    for line in lines:
+        if line.startswith("--- a/security/mac_process.c"):
+            break
+        if line.startswith("+volatile int gaokun_di_enabled") or line.startswith("+bool gaokun_di_launch_constraint_match("):
+            collecting = True
+        if collecting:
+            if line.startswith("+"):
+                blocks.append(line[1:])
+            elif line.startswith(" static int") or line.startswith("@@"):
+                collecting = False
+    code = "\n".join(blocks) + "\n"
+    assert "gaokun_dynamic_island_prepare" in code
+    assert "gaokun_di_launch_constraint_match" in code
+    return code
+
+
+class TestDynamicIslandPatcher(unittest.TestCase):
+    def test_extract_and_patch_fat32_fat64_and_thin(self):
+        arm64e = bytes(_make_synthetic_arm64e(subtype=2))
+        arm64e_x1 = bytes(_make_synthetic_arm64e(subtype=12))
+
+        for label, blob in (
+            ("thin", arm64e),
+            ("fat32", _make_fat32([(di.CPU_TYPE_ARM64, 0x80000002, arm64e), (di.CPU_TYPE_ARM64, 0x8000000C, arm64e_x1)])),
+            ("fat64", _make_fat64([(di.CPU_TYPE_ARM64, 0x8000000C, arm64e_x1), (di.CPU_TYPE_ARM64, 0x80000002, arm64e)])),
+        ):
+            with self.subTest(container=label):
+                extracted, kind = di.extract_arm64e_slice(blob)
+                self.assertEqual(kind, label)
+                self.assertEqual(extracted, arm64e)
+
+                patched = di.patch_arm64e_binary(extracted)
+                self.assertEqual(len(patched), len(arm64e))
+                di.verify_patched_instructions(patched)
+
+                # Only the exact 5 * 4 = 20 bytes changed.
+                changed_offsets = [i for i, (a, b) in enumerate(zip(arm64e, patched)) if a != b]
+                expected_ranges = {off + k for s in di.PATCH_SITES for off in (s.offset,) for k in range(4)}
+                self.assertTrue(set(changed_offsets) <= expected_ranges)
+                self.assertGreaterEqual(len(changed_offsets), len(di.PATCH_SITES))
+
+                # Re-patching an already-patched binary must fail cleanly.
+                with self.assertRaisesRegex(ValueError, "already patched"):
+                    di.patch_arm64e_binary(patched)
+
+    def test_rejects_arm64e_x1_only_or_opcode_mismatch(self):
+        x1_only = bytes(_make_synthetic_arm64e(subtype=12))
+        with self.assertRaisesRegex(ValueError, "expected arm64e"):
+            di.extract_arm64e_slice(x1_only)
+        with self.assertRaisesRegex(ValueError, "expected exactly 1 arm64e slice"):
+            di.extract_arm64e_slice(_make_fat32([(di.CPU_TYPE_ARM64, 0x8000000C, x1_only)]))
+
+        bad = _make_synthetic_arm64e(subtype=2)
+        struct.pack_into("<I", bad, di.PATCH_SITES[0].offset, 0xD503201F)  # NOP
+        with self.assertRaisesRegex(ValueError, "opcode mismatch"):
+            di.patch_arm64e_binary(bytes(bad))
+
+        with self.assertRaisesRegex(ValueError, "too small"):
+            di.patch_arm64e_binary(bytes(_make_synthetic_arm64e(size=0x1000)))
+
+    def test_parse_codesign_superblob(self):
+        macho = _make_synthetic_arm64e(size=0x20000)
+        cd_payload = bytearray(64)
+        struct.pack_into(">II", cd_payload, 0, di.CSMAGIC_CODEDIRECTORY, len(cd_payload))
+        struct.pack_into(
+            ">IIIIIIIBBBB",
+            cd_payload,
+            8,
+            0x20400,  # version
+            di.CS_ADHOC,
+            44,  # hashOffset
+            44,  # identOffset
+            0,
+            0,
+            0x10000,
+            32,  # hashSize
+            di.CS_HASHTYPE_SHA256,
+            0,  # platform
+            di.ARM64E_PAGE_SHIFT,
+        )
+        ent_blob = struct.pack(">II", 0xFADE7171, 8)
+        der_blob = struct.pack(">II", 0xFADE7172, 8)
+        sb_header = 12 + 3 * 8
+        off_cd = sb_header
+        off_ent = off_cd + len(cd_payload)
+        off_der = off_ent + len(ent_blob)
+        sb_len = off_der + len(der_blob)
+        sb = (
+            struct.pack(">III", di.CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 3)
+            + struct.pack(">II", di.CSSLOT_CODEDIRECTORY, off_cd)
+            + struct.pack(">II", di.CSSLOT_ENTITLEMENTS, off_ent)
+            + struct.pack(">II", di.CSSLOT_DER_ENTITLEMENTS, off_der)
+            + bytes(cd_payload)
+            + ent_blob
+            + der_blob
+        )
+        cs_off = len(macho) - len(sb)
+        struct.pack_into("<6I", macho, 0, di.MH_MAGIC_64, di.CPU_TYPE_ARM64, 0x80000002, 2, 1, 16)
+        struct.pack_into("<IIII", macho, 32, di.LC_CODE_SIGNATURE, 16, cs_off, len(sb))
+        macho[cs_off : cs_off + len(sb)] = sb
+
+        info = di.parse_codesign_superblob(bytes(macho))
+        self.assertEqual(info["cdhash"], hashlib.sha256(cd_payload).hexdigest()[:40])
+        self.assertEqual(info["page_shift"], 14)
+        self.assertEqual(info["page_size"], 16384)
+        self.assertTrue(info["has_entitlements"])
+        self.assertTrue(info["has_der_entitlements"])
+        self.assertEqual(info["flags"], di.CS_ADHOC)
+
+
+class TestDynamicIslandTrustCache(unittest.TestCase):
+    def test_module_format_and_parity_with_unixnu_script(self):
+        cd1 = "37ed48e10105c2842cda0cdcce9259e41348626f"
+        cd2 = "1111111111111111111111111111111111111111"
+        base_mod = di.build_trust_module([cd2])
+        self.assertEqual(len(base_mod), 48)
+        mod = di.build_trust_module([cd1])
+        self.assertEqual(len(mod), 48)
+        mod_uuid, hashes = di.parse_trust_module(mod)
+        self.assertEqual(hashes, [cd1])
+        self.assertEqual(
+            mod_uuid,
+            uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.owner:" + cd1).bytes,
+        )
+
+        base_bundle = _make_minimal_trustcache([base_mod])
+        appended = di.append_module_to_trustcache(base_bundle, mod)
+        mods = di.parse_trustcache_bundle(appended)
+        self.assertEqual(mods, [base_mod, mod])
+
+        # Reject duplicate module UUID.
+        with self.assertRaisesRegex(ValueError, "already contains"):
+            di.append_module_to_trustcache(appended, mod)
+
+        # Reject bad entry tail, bad version, unsorted entries.
+        bad_tail = bytearray(mod)
+        bad_tail[-1] = 1
+        with self.assertRaisesRegex(ValueError, "entry tail"):
+            di.parse_trust_module(bytes(bad_tail))
+        bad_ver = bytearray(mod)
+        struct.pack_into("<I", bad_ver, 0, 1)
+        with self.assertRaisesRegex(ValueError, "version=2"):
+            di.parse_trust_module(bytes(bad_ver))
+
+        # Byte-for-byte parity with UniXNU scripts/trust-append-module.py.
+        if TRUST_APPEND.is_file():
+            with tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                src = t / "base.trustcache"
+                dst = t / "out.trustcache"
+                src.write_bytes(base_bundle)
+                subprocess.run(
+                    [sys.executable, "-B", str(TRUST_APPEND), str(src), str(dst), cd1],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(appended, dst.read_bytes())
+
+    def test_esp_export_dynamic_island_opt_in_and_fail_closed(self):
+        cd_base = "1111111111111111111111111111111111111111"
+        cd_di = "37ed48e10105c2842cda0cdcce9259e41348626f"
+        base_tc = _make_minimal_trustcache([di.build_trust_module([cd_base])])
+        di_mod = di.build_trust_module([cd_di])
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            folder = base / "cand"
+            folder.mkdir()
+            root = base / "pkg"
+            root.mkdir()
+            stub = base / "stub"
+            stub.write_bytes(b"x")
+            menu = (
+                '[[driver]]\npath = "Drivers/Gaokun3SlBounce.efi"\n'
+                '[[driver]]\npath = "Drivers/DarwinBoot.efi"\n'
+                '[[entry]]\ntitle = "Gaokun - D39"\npath = "Payloads/kernel-d31.macho"\n'
+                'args = "-v keepsyms=1 gk-di=1"\n'
+            ).encode()
+            (root / "unixnu.toml").write_bytes(menu)
+            (root / "kernel-d31.macho").write_bytes(
+                b"gk-di\0GK3DI on=1 stage=%d rc=%d\n"
+                b"GK3DI on=%d stage=%d rc=%d lc=%d\0"
+                b"gaokun_dynamic_island\0com.apple.MenuBarAgent\0com.apple.xpc.proxy\0"
+            )
+            wifi_tc = folder / "Wifi.trustcache"
+            wifi_tc.write_bytes(base_tc)
+            di_dir = base / "di-out"
+            di_dir.mkdir()
+            (di_dir / di.MODULE_NAME).write_bytes(di_mod)
+
+            pkg = mock.Mock(OUT=base, MENU="unixnu.toml", D31="kernel-d31.macho", DYNAMIC_ISLAND="gk-di")
+            pkg.package.return_value = root, {}
+            pkg.menu.return_value = menu
+            pkg.effective.return_value = {"gk-di": "1"}
+            pkg.service_trust.return_value = wifi_tc
+
+            # 1. Fail closed when gk-di=1 is requested without --dynamic-island or staged DynamicIsland.trustcache.
+            dest_fail = base / "export-fail"
+            cmd_fail = ["esp_export", "--output", str(dest_fail), "--package", folder.name, "--boot-args", "gk-di=1"]
+            for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                cmd_fail += [opt, str(stub)]
+            with mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_fail):
+                with self.assertRaisesRegex(SystemExit, "requires --dynamic-island"):
+                    esp_export.main()
+            self.assertFalse(dest_fail.exists())
+
+            # 2. Succeed when --dynamic-island <dir> is provided; base Wifi.trustcache remains untouched.
+            dest_ok = base / "export-ok"
+            cmd_ok = [
+                "esp_export",
+                "--output", str(dest_ok),
+                "--package", folder.name,
+                "--boot-args", "gk-di=1",
+                "--dynamic-island", str(di_dir),
+            ]
+            for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                cmd_ok += [opt, str(stub)]
+            with mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_ok):
+                esp_export.main()
+            exported_tc = (dest_ok / "kernel-d31.macho.trustcache").read_bytes()
+            self.assertEqual(exported_tc, di.append_module_to_trustcache(base_tc, di_mod))
+            self.assertEqual(wifi_tc.read_bytes(), base_tc)
+
+            # 3. Also succeed when candidate already has staged DynamicIsland.trustcache matching Wifi.trustcache.
+            staged_tc = folder / di.TRUST_NAME
+            staged_tc.write_bytes(exported_tc)
+            dest_staged = base / "export-staged"
+            cmd_staged = ["esp_export", "--output", str(dest_staged), "--package", folder.name, "--boot-args", "gk-di=1"]
+            for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                cmd_staged += [opt, str(stub)]
+            with mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_staged):
+                esp_export.main()
+            self.assertEqual((dest_staged / "kernel-d31.macho.trustcache").read_bytes(), exported_tc)
+
+            # 4. Reject mismatched staged DynamicIsland.trustcache (stale base) unless --dynamic-island is passed.
+            other_base = _make_minimal_trustcache([di.build_trust_module(["2222222222222222222222222222222222222222"])])
+            staged_tc.write_bytes(di.append_module_to_trustcache(other_base, di_mod))
+            dest_mismatch = base / "export-mismatch"
+            cmd_mismatch = ["esp_export", "--output", str(dest_mismatch), "--package", folder.name, "--boot-args", "gk-di=1"]
+            for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                cmd_mismatch += [opt, str(stub)]
+            with mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_mismatch):
+                with self.assertRaisesRegex(SystemExit, "does not match selected trustcache"):
+                    esp_export.main()
+            self.assertFalse(dest_mismatch.exists())
+
+    def test_stage_dynamic_island_trust_leaves_base_untouched(self):
+        cd_base = "1111111111111111111111111111111111111111"
+        cd_di = "37ed48e10105c2842cda0cdcce9259e41348626f"
+        base_tc = _make_minimal_trustcache([di.build_trust_module([cd_base])])
+        di_mod = di.build_trust_module([cd_di])
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            layout = work / "layout.json"
+            volumes = {k: str(uuid.uuid4()) for k in ("os", "data", "app", "systemos", "container")}
+            layout.write_text(json.dumps(dict(volumes, bytes=4096)))
+            folder = work / "cand"
+            folder.mkdir()
+            (folder / "Wifi.trustcache").write_bytes(base_tc)
+            (folder / "Desktop.trustcache").write_bytes(base_tc)
+            mod_dir = work / "di"
+            mod_dir.mkdir()
+            (mod_dir / di.MODULE_NAME).write_bytes(di_mod)
+
+            env = dict(os.environ, GK3_OS="26C62", GK3_APFS_LAYOUT=str(layout))
+            subprocess.run(
+                [
+                    sys.executable, "-B", "-c",
+                    f"import sys; from pathlib import Path; sys.path.insert(0, {str(ROOT / 'tools/_lib')!r}); "
+                    "import device_package as dp\n"
+                    f"out = dp.stage_dynamic_island_trust(Path({str(folder)!r}), Path({str(mod_dir)!r}))\n"
+                    "assert out.name == 'DynamicIsland.trustcache'\n",
+                ],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual((folder / "Wifi.trustcache").read_bytes(), base_tc)
+            self.assertEqual((folder / "Desktop.trustcache").read_bytes(), base_tc)
+            self.assertEqual(
+                (folder / di.TRUST_NAME).read_bytes(),
+                di.append_module_to_trustcache(base_tc, di_mod),
+            )
+
+
+class TestDynamicIslandKernelOverlay(unittest.TestCase):
+    def test_patch_wired_and_daily_args_untouched(self):
+        self.assertTrue(PATCH.is_file())
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-di", daily)
+
+        dev_text = DEVICE.read_text()
+        self.assertIn('"dynamic-island-overlay.patch"', dev_text)
+
+        env = dict(os.environ)
+        if not (ROOT / ".build/26C62/layout.json").is_file():
+            env.setdefault("GK3_OS", "26C5035r")
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                f"import sys; sys.path.insert(0, {str(ROOT / 'tools/_lib')!r}); "
+                "import device\n"
+                "for assertions in (False, True):\n"
+                "    patches = device.xnu_base_patches(assertions=assertions)\n"
+                "    assert 'dynamic-island-overlay.patch' in patches\n",
+            ],
+            env=env,
+            check=True,
+        )
+
+    def test_no_apple_binaries_tracked_in_git(self):
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+        bad = [p for p in tracked if "MenuBarAgent" in p or p.endswith(".module")]
+        self.assertEqual(bad, [], f"unexpected Apple/trustcache artifacts tracked in Git: {bad}")
+
+    def test_patch_applies_zero_fuzz_and_preserves_downstream_patches(self):
+        patch_text = PATCH.read_text()
+        self.assertIn("--- a/security/mac_process.c", patch_text)
+        self.assertIn("+	if (gaokun_di_launch_constraint_match(curp, imgp)) {", patch_text)
+        self.assertNotIn("no-lc=1", patch_text)
+
+        feed_root = next((p for p in XNU_FEED_ROOT_CANDIDATES if (p / "bsd/kern/kern_exec.c").is_file()), None)
+        plist_path = next((p for p in XNU_PATCHLIST_CANDIDATES if p.is_file()), None)
+        if feed_root is None or plist_path is None:
+            self.skipTest("26C62 XNU feed not staged locally")
+
+        targets = ("bsd/kern/kern_exec.c", "security/mac_process.c")
+
+        def extract_target_diffs(p: Path) -> str:
+            txt = p.read_text(errors="replace")
+            if not any(rel in txt for rel in targets):
+                return ""
+            out, keep = [], False
+            for line in txt.splitlines(True):
+                if line.startswith("diff --git "):
+                    keep = any(rel in line for rel in targets)
+                elif line.startswith("--- a/"):
+                    keep = any(line.startswith(f"--- a/{rel}") for rel in targets)
+                if keep:
+                    out.append(line)
+            return "".join(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            for rel in targets:
+                dst = t / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((feed_root / rel).read_bytes())
+
+            pre, post = [], []
+            seen_scanout = False
+            for pstr in plist_path.read_text().splitlines():
+                p = Path(pstr)
+                if p.name == "scanout.patch":
+                    seen_scanout = True
+                (post if seen_scanout else pre).append(p)
+
+            for p in pre:
+                sub = extract_target_diffs(p)
+                if sub:
+                    subprocess.run(
+                        ["patch", "-p1", "--batch", "--no-backup-if-mismatch"],
+                        input=sub, text=True, cwd=t, check=True, capture_output=True,
+                    )
+
+            # Zero-fuzz apply of dynamic-island-overlay.patch across both kern_exec.c and mac_process.c.
+            subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=t, check=True, capture_output=True, text=True)
+            subprocess.run(
+                ["patch", "-p1", "--fuzz=0", "--batch", "--no-backup-if-mismatch"],
+                input=patch_text, text=True, cwd=t, check=True, capture_output=True,
+            )
+
+            # Every subsequent board patch touching kern_exec.c or mac_process.c must still apply cleanly.
+            for p in post:
+                sub = extract_target_diffs(p)
+                if sub:
+                    subprocess.run(
+                        ["patch", "-p1", "--batch", "--no-backup-if-mismatch"],
+                        input=sub, text=True, cwd=t, check=True, capture_output=True,
+                    )
+
+    def test_kernel_overlay_c_logic_under_asan_ubsan(self):
+        """Compile the exact C code from dynamic-island-overlay.patch under ASan/UBSan
+        and exhaustively exercise overlay mount logic and scoped launch-constraint matching."""
+        added_c = _extract_added_c_from_patch()
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define XNU_OWNER_DATA_MOUNT 1
+#define XNU_TARGET_OS_OSX 1
+#define NATIVE_OWNER_DATA_MOUNT_POINT "/System/Volumes/Data"
+#define VNODE_LOOKUP_NOFOLLOW_ANY 0x80
+#define MNT_NOSUID 0x00000008
+#define MNT_DONTBROWSE 0x00100000
+#define MNT_UNION 0x00000020
+#define CTLTYPE_STRING 3
+#define CTLFLAG_RD 0x80000000
+#define CTLFLAG_LOCKED 0x00400000
+#define OID_AUTO (-1)
+#define NULLVP ((vnode_t)NULL)
+#define OS_REASON_NULL NULL
+#define IMGPF_SPAWN 0x00000010u
+#define IMGPF_EXEC 0x00000100u
+#define CS_VALID 0x00000001u
+#define CS_SIGNED 0x20000000u
+#define CS_LAUNCH_TYPE_NONE 0
+#define CS_LAUNCH_TYPE_SYSTEM_SERVICE 1
+#define CS_VALIDATION_CATEGORY_INVALID 0u
+#define CS_VALIDATION_CATEGORY_PLATFORM 1u
+
+typedef uint64_t user_addr_t;
+typedef int pid_t;
+typedef struct vfs_context *vfs_context_t;
+typedef struct statfs_mock { char f_fstypename[16]; } statfs_mock_t;
+typedef struct mount { statfs_mock_t sfs; } *mount_t;
+enum vtype { VNON, VREG, VDIR, VLNK };
+typedef struct vnode {
+    mount_t mnt;
+    enum vtype type;
+    uint32_t uid;
+    uint16_t mode;
+    uint32_t nlink;
+    uint64_t size;
+    uint64_t fileid;
+    int ref;
+} *vnode_t;
+
+struct cs_blob {
+    int platform_binary;
+    unsigned int validation_category;
+    const char *identity;
+};
+
+struct proc {
+    pid_t pid;
+    pid_t orig_ppid;
+    uint32_t csflags;
+    struct cs_blob *blob;
+};
+typedef struct proc *proc_t;
+
+struct _posix_spawnattr {
+    uint8_t psa_launch_type;
+};
+
+struct image_params {
+    vnode_t ip_vp;
+    uint32_t ip_flags;
+    int ip_mac_return;
+    void *ip_cs_error;
+    void *ip_px_sa;
+};
+
+struct vnode_attr {
+    uint32_t wanted;
+    uint32_t supported;
+    uint32_t va_uid;
+    uint16_t va_mode;
+    uint32_t va_nlink;
+    uint64_t va_data_size;
+    uint64_t va_fileid;
+};
+#define VATTR_INIT(v) memset((v), 0, sizeof(*(v)))
+#define VATTR_BIT_va_uid 1u
+#define VATTR_BIT_va_mode 2u
+#define VATTR_BIT_va_nlink 4u
+#define VATTR_BIT_va_data_size 8u
+#define VATTR_BIT_va_fileid 16u
+#define VATTR_WANTED(v, f) ((v)->wanted |= VATTR_BIT_##f)
+#define VATTR_IS_SUPPORTED(v, f) (((v)->supported & VATTR_BIT_##f) != 0)
+
+struct sysctl_oid;
+struct sysctl_req {
+    void *newptr;
+    char out[128];
+    size_t out_len;
+};
+#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+#define SYSCTL_PROC(parent, nbr, name, kind, a1, a2, fn, fmt, desc) static int (*const _reg_##name) SYSCTL_HANDLER_ARGS = (fn);
+static int SYSCTL_OUT(struct sysctl_req *req, const void *p, size_t n) {
+    assert(n <= sizeof(req->out));
+    memcpy(req->out, p, n);
+    req->out_len = n;
+    return 0;
+}
+
+static struct mount g_data_mnt = {{"apfs"}};
+static struct mount g_sys_mnt = {{"apfs"}};
+static struct mount g_bind_mnt = {{"bindfs"}};
+
+typedef struct {
+    const char *path;
+    struct vnode vn;
+    int lookup_err;
+    bool present;
+} MockEntry;
+
+static MockEntry g_fs[16];
+static size_t g_fs_n = 0;
+static int g_boot_di = -1;
+static int g_lookups = 0;
+static int g_live_refs = 0;
+static int g_bind_calls = 0;
+static int g_bind_flags = 0;
+static int g_bind_rc = 0;
+static bool g_bind_updates_verify = true;
+static uint64_t g_bind_verify_fileid = 0x51a7f00du;
+static int g_getattr_err = 0;
+static proc_t g_current_proc = NULL;
+
+static vfs_context_t vfs_context_current(void) { return (vfs_context_t)1; }
+static mount_t vnode_mount(vnode_t vp) { return vp->mnt; }
+static enum vtype vnode_vtype(vnode_t vp) { return vp->type; }
+static statfs_mock_t *vfs_statfs(mount_t m) { return &m->sfs; }
+static void vnode_put(vnode_t vp) { assert(vp->ref > 0); vp->ref--; g_live_refs--; }
+static proc_t current_proc(void) { return g_current_proc; }
+static pid_t proc_getpid(proc_t p) { return p->pid; }
+static pid_t proc_original_ppid(proc_t p) { return p->orig_ppid; }
+static uint32_t proc_getcsflags(proc_t p) { return p->csflags; }
+static struct cs_blob *csproc_get_blob(proc_t p) { return p ? p->blob : NULL; }
+static int csproc_get_platform_binary(proc_t p) { return (p && p->blob) ? p->blob->platform_binary : 0; }
+static unsigned int csblob_get_validation_category(struct cs_blob *b) { return b->validation_category; }
+static const char *csblob_get_identity(struct cs_blob *b) { return b->identity; }
+
+static bool PE_parse_boot_argn(const char *name, void *buf, int sz) {
+    assert(strcmp(name, "gk-di") == 0);
+    if (g_boot_di < 0) return false;
+    uint32_t v = (uint32_t)g_boot_di;
+    assert(sz == (int)sizeof(v));
+    memcpy(buf, &v, sizeof(v));
+    return true;
+}
+
+static int vnode_lookup(const char *path, int flags, vnode_t *vpp, vfs_context_t ctx) {
+    (void)ctx;
+    assert(flags == VNODE_LOOKUP_NOFOLLOW_ANY);
+    g_lookups++;
+    for (size_t i = 0; i < g_fs_n; ++i) {
+        if (strcmp(g_fs[i].path, path) == 0) {
+            if (!g_fs[i].present) return ENOENT;
+            if (g_fs[i].lookup_err) return g_fs[i].lookup_err;
+            g_fs[i].vn.ref++;
+            g_live_refs++;
+            *vpp = &g_fs[i].vn;
+            return 0;
+        }
+    }
+    return ENOENT;
+}
+
+static int vnode_getattr(vnode_t vp, struct vnode_attr *va, vfs_context_t ctx) {
+    (void)ctx;
+    if (g_getattr_err) return g_getattr_err;
+    va->va_uid = vp->uid;
+    va->va_mode = vp->mode;
+    va->va_nlink = vp->nlink;
+    va->va_data_size = vp->size;
+    va->va_fileid = vp->fileid;
+    va->supported = va->wanted;
+    return 0;
+}
+
+static int native_cryptex_os_bind(proc_t p, user_addr_t scratch, const char *source, const char *point, int flags) {
+    (void)p; (void)scratch;
+    assert(strcmp(source, "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app") == 0);
+    assert(strcmp(point, "/System/Library/CoreServices/MenuBarAgent.app") == 0);
+    g_bind_calls++;
+    g_bind_flags = flags;
+    if (g_bind_rc == 0 && g_bind_updates_verify) {
+        for (size_t i = 0; i < g_fs_n; ++i) {
+            if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent") == 0) {
+                g_fs[i].present = true;
+                g_fs[i].vn.mnt = &g_bind_mnt;
+                g_fs[i].vn.type = VREG;
+                g_fs[i].vn.fileid = g_bind_verify_fileid;
+            }
+        }
+    }
+    return g_bind_rc;
+}
+
+/* Exact kernel code under test from dynamic-island-overlay.patch */
+""" + added_c + r"""
+
+static void reset_fs(void) {
+    g_fs_n = 0;
+    g_lookups = 0;
+    g_live_refs = 0;
+    g_bind_calls = 0;
+    g_bind_flags = 0;
+    g_bind_rc = 0;
+    g_bind_updates_verify = true;
+    g_bind_verify_fileid = 0x51a7f00du;
+    g_getattr_err = 0;
+    g_current_proc = NULL;
+    gaokun_di_enabled = 0;
+    gaokun_di_stage = 0;
+    gaokun_di_status = 0;
+    gaokun_di_lc_allowed = 0;
+    gaokun_di_mount = NULL;
+    gaokun_di_exec_fileid = 0;
+
+    const char *dirs[] = {
+        "/System/Volumes/Data/private/var/gaokun3",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app/Contents",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app/Contents/MacOS",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app/Contents/_CodeSignature",
+    };
+    for (size_t i = 0; i < sizeof(dirs)/sizeof(dirs[0]); ++i) {
+        g_fs[g_fs_n++] = (MockEntry){ dirs[i], { &g_data_mnt, VDIR, 0, 0755, 2, 0, 100u + i, 0 }, 0, true };
+    }
+    const char *files[] = {
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app/Contents/MacOS/MenuBarAgent",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app/Contents/Info.plist",
+        "/System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app/Contents/_CodeSignature/CodeResources",
+    };
+    for (size_t i = 0; i < sizeof(files)/sizeof(files[0]); ++i) {
+        g_fs[g_fs_n++] = (MockEntry){ files[i], { &g_data_mnt, VREG, 0, (uint16_t)(i == 0 ? 0755 : 0644), 1, 4096, 200u + i, 0 }, 0, true };
+    }
+    g_fs[g_fs_n++] = (MockEntry){ "/System/Library/CoreServices/MenuBarAgent.app", { &g_sys_mnt, VDIR, 0, 0755, 2, 0, 300u, 0 }, 0, true };
+    g_fs[g_fs_n++] = (MockEntry){ "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent", { &g_sys_mnt, VREG, 0, 0755, 1, 4096, 301u, 0 }, 0, true };
+}
+
+static void check_sysctl(const char *expected) {
+    struct sysctl_req req;
+    memset(&req, 0, sizeof(req));
+    assert(_reg_gaokun_dynamic_island(NULL, NULL, 0, &req) == 0);
+    assert(req.out_len == strlen(expected) + 1);
+    assert(strcmp(req.out, expected) == 0);
+    req.newptr = (void *)1;
+    assert(_reg_gaokun_dynamic_island(NULL, NULL, 0, &req) == EPERM);
+}
+
+int main(void) {
+    /* 1. Default OFF (boot-arg absent or 0): zero VFS calls, zero mounts, LC matcher always false. */
+    reset_fs();
+    g_boot_di = -1;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_lookups == 0 && g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=0 stage=0 rc=0 lc=0");
+
+    reset_fs();
+    g_boot_di = 0;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_lookups == 0 && g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=0 stage=0 rc=0 lc=0");
+
+    /* 2. Valid gk-di=1 boot: non-union read-only bindfs mount succeeds (stage=4, rc=0) and captures mount + fileid. */
+    reset_fs();
+    g_boot_di = 1;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1);
+    assert((g_bind_flags & MNT_UNION) == 0);
+    assert(g_bind_flags == (MNT_NOSUID | MNT_DONTBROWSE));
+    assert(g_live_refs == 0);
+    assert(gaokun_di_mount == &g_bind_mnt);
+    assert(gaokun_di_exec_fileid == 0x51a7f00du);
+    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=0");
+
+    /* 2b. Scoped launch-constraint matcher: direct launchd + xpcproxy SETEXEC + every negative branch. */
+    struct proc launchd = { 1, 0, CS_VALID | CS_SIGNED, NULL };
+    struct cs_blob xpcproxy_blob = { 1, CS_VALIDATION_CATEGORY_PLATFORM, "com.apple.xpc.proxy" };
+    struct proc xpcproxy = { 314, 1, CS_VALID | CS_SIGNED, &xpcproxy_blob };
+    struct cs_blob valid_blob = { 1, CS_VALIDATION_CATEGORY_PLATFORM, "com.apple.MenuBarAgent" };
+    struct proc child = { 409, 1, CS_VALID | CS_SIGNED, &valid_blob };
+    struct _posix_spawnattr psa = { CS_LAUNCH_TYPE_SYSTEM_SERVICE };
+    struct vnode target_vp = { &g_bind_mnt, VREG, 0, 0755, 1, 4096, 0x51a7f00du, 1 };
+    struct image_params imgp = { &target_vp, IMGPF_SPAWN, 0, OS_REASON_NULL, &psa };
+    g_current_proc = &launchd;
+
+    /* Positive 1: direct launchd (PID 1) posix_spawn */
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == true);
+    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=1");
+
+    /* Positive 2: xpcproxy POSIX_SPAWN_SETEXEC trampoline (real macOS LaunchAgent path) */
+    g_current_proc = &xpcproxy;
+    imgp.ip_flags = IMGPF_EXEC;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == true);
+    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=2");
+
+    /* Negative xpcproxy / IMGPF_EXEC cases */
+    /* Wrong flag: xpcproxy without IMGPF_EXEC (PID != 1 cannot use direct launchd branch) */
+    imgp.ip_flags = IMGPF_SPAWN;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_flags = IMGPF_EXEC;
+    /* Plain execve (psa == NULL) from xpcproxy must fail */
+    imgp.ip_px_sa = NULL;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_px_sa = &psa;
+    /* Non-xpcproxy platform binary launched by PID 1 doing SETEXEC must fail */
+    xpcproxy_blob.identity = "com.apple.loginwindow";
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy_blob.identity = NULL;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy_blob.identity = "com.apple.xpc.proxy";
+    /* Unsigned / non-platform / wrong-category / null-blob xpcproxy must fail */
+    xpcproxy.csflags = CS_VALID;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy.csflags = CS_SIGNED;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy.csflags = CS_VALID | CS_SIGNED;
+    xpcproxy_blob.platform_binary = 0;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy_blob.platform_binary = 1;
+    xpcproxy_blob.validation_category = CS_VALIDATION_CATEGORY_INVALID;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy_blob.validation_category = CS_VALIDATION_CATEGORY_PLATFORM;
+    xpcproxy.blob = NULL;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy.blob = &xpcproxy_blob;
+    /* xpcproxy not originally spawned by PID 1 must fail */
+    xpcproxy.orig_ppid = 501;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    xpcproxy.orig_ppid = 1;
+
+    /* Restore direct launchd state for remaining negative checks */
+    g_current_proc = &launchd;
+    imgp.ip_flags = IMGPF_SPAWN;
+
+    /* Negative: null args / prior MAC or CS failure */
+    assert(gaokun_di_launch_constraint_match(NULL, &imgp) == false);
+    assert(gaokun_di_launch_constraint_match(&child, NULL) == false);
+    imgp.ip_mac_return = EACCES;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_mac_return = 0;
+    imgp.ip_cs_error = (void *)1;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_cs_error = OS_REASON_NULL;
+
+    /* Negative: vnode null / wrong type / wrong mount / reused non-bindfs mount / wrong fileid / getattr error */
+    imgp.ip_vp = NULLVP;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_vp = &target_vp;
+    target_vp.type = VDIR;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    target_vp.type = VREG;
+    target_vp.mnt = &g_sys_mnt;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    target_vp.mnt = &g_data_mnt;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    target_vp.mnt = &g_bind_mnt;
+    strcpy(g_bind_mnt.sfs.f_fstypename, "apfs");
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    strcpy(g_bind_mnt.sfs.f_fstypename, "bindfs");
+    target_vp.fileid = 0xdeadbeefu;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    target_vp.fileid = 0x51a7f00du;
+    g_getattr_err = EIO;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    g_getattr_err = 0;
+
+    /* Negative: neither IMGPF_SPAWN nor IMGPF_EXEC / caller not PID 1 / orig_ppid != 1 / wrong launch type */
+    imgp.ip_flags = 0;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_flags = IMGPF_SPAWN;
+    launchd.pid = 501;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    launchd.pid = 1;
+    child.orig_ppid = 501;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    child.orig_ppid = 1;
+    imgp.ip_px_sa = NULL;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    imgp.ip_px_sa = &psa;
+    psa.psa_launch_type = CS_LAUNCH_TYPE_NONE;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    psa.psa_launch_type = 3;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    psa.psa_launch_type = CS_LAUNCH_TYPE_SYSTEM_SERVICE;
+
+    /* Negative: missing blob / non-platform / wrong validation category / missing CS flags / wrong identity */
+    child.blob = NULL;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    child.blob = &valid_blob;
+    valid_blob.platform_binary = 0;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    valid_blob.platform_binary = 1;
+    valid_blob.validation_category = CS_VALIDATION_CATEGORY_INVALID;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    valid_blob.validation_category = CS_VALIDATION_CATEGORY_PLATFORM;
+    child.csflags = CS_VALID;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    child.csflags = CS_SIGNED;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    child.csflags = CS_VALID | CS_SIGNED;
+    valid_blob.identity = "com.apple.Safari";
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    valid_blob.identity = NULL;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    valid_blob.identity = "com.apple.MenuBarAgent";
+
+    /* Negative: disabled or stage != 4 */
+    gaokun_di_stage = 3;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    gaokun_di_stage = 4;
+    gaokun_di_enabled = 0;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    gaokun_di_enabled = 1;
+
+    /* None of the negative checks incremented lc. */
+    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=2");
+    /* Still succeeds on subsequent gui/501 xpcproxy relaunch once all invariants hold. */
+    g_current_proc = &xpcproxy;
+    imgp.ip_flags = IMGPF_EXEC;
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == true);
+    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=3");
+
+    /* 3. Missing source bundle falls back cleanly (ENOENT, 0 mounts). */
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[2].present = false;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    assert(gaokun_di_stage == 1 && gaokun_di_status == ENOENT);
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+
+    /* 4. Non-root owner or group/world-writable backing dir refused (EPERM). */
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[2].vn.uid = 501;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[6].vn.mode = 0775;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+
+    /* 5. Non-executable binary or hardlink (nlink != 1) refused (EPERM). */
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[6].vn.mode = 0644;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[6].vn.nlink = 2;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+
+    /* 6. Mount point on Data volume refused (EPERM). */
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[9].vn.mnt = &g_data_mnt;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+
+    /* 7. Mount failure records stage=2 and error cleanly. */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_rc = EACCES;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 2 && gaokun_di_status == EACCES);
+
+    /* 8. Post-mount probe seeing non-bindfs or zero fileid records stage=3 and EPERM. */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_updates_verify = false;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+
+    puts("PASS dynamic_island_overlay_c_host (ASan/UBSan)");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "di_overlay_host.c"
+            exe = Path(td) / "di_overlay_host"
+            src.write_text(harness)
+            subprocess.run(
+                [
+                    "clang", "-std=c11", "-O1", "-g",
+                    "-Wall", "-Wextra", "-Werror", "-Wconversion", "-Wsign-compare",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,7 @@ from device import OUT
 from device_package import (
     validate_gpu_options,
     validate_video_options,
+    validate_dynamic_island_options,
     BACKUP,
     CA_PACE, APP_METAL, GK_PT, PRESENT_KEEP, PROFILE, PROFILE_BASE, PROFILE_KEY, compact, effective, expand, SWAP_DISPATCH, FLEX_MODES, CPU8, CPUFREQ, WIFI_EARLY,
     D31,
@@ -40,6 +41,7 @@ from device_package import (
     TOUCH_GENI,
     TOUCH_SYNC,
     TOUCH_IDLE,
+    DYNAMIC_ISLAND,
     EC_INFO,
     ESP_RW,
     SE6_PROBE,
@@ -1217,6 +1219,9 @@ def deployment(slot, *, installed, reference=None, flags="", identity_hash=None)
             "export USB trial menus to removable media with esp_export.py")
     validate_gpu_options(effective(flags), root / D31)
     validate_video_options(effective(flags), root / D31)
+    validate_dynamic_island_options(effective(flags), root / D31)
+    require(effective(flags).get(DYNAMIC_ISLAND) != "1",
+            "export gk-di=1 menus with tools/esp_export.py --dynamic-island <module-or-dir>")
     keyboard = effective(flags).get(OSK)
     for key, marker in ((GPU_PREFLIGHT,b"PF take="), (SE6_PROBE,b"SPI6 end="),
                         (NM_PROBE,b"NM14 end="),

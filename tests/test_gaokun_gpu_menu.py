@@ -247,6 +247,35 @@ class TestGpuMenu(unittest.TestCase):
         kernel.read_bytes.return_value += b" gk-ifpc\0GMU IFPC active"
         package.validate_gpu_options(package.effective(UBWC + " gk-ifpc=1"), kernel)
 
+    def test_dynamic_island_is_opt_in_and_requires_capable_kernel(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-di", self.arguments(daily))
+        self.assertNotIn("gk-di", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-di={value}")["gk-di"], value)
+        for bad in ("gk-di=2", "gk-di=yes", "gk-di=0 gk-di=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+        kernel = mock.Mock()
+        package.validate_dynamic_island_options(package.effective(UBWC), kernel)
+        kernel.read_bytes.assert_not_called()
+        # Reject kernels missing the overlay or the v2 scoped launch-constraint exception (incl. xpcproxy).
+        for incomplete in (
+            b"gk-di\0",
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d\ngaokun_dynamic_island\0",
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d\nGK3DI on=%d stage=%d rc=%d lc=%d\0gaokun_dynamic_island\0",
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d\nGK3DI on=%d stage=%d rc=%d lc=%d\0gaokun_dynamic_island\0com.apple.MenuBarAgent\0",
+        ):
+            kernel.read_bytes.return_value = incomplete
+            with self.subTest(incomplete=incomplete), self.assertRaises(ValueError):
+                package.validate_dynamic_island_options(package.effective(UBWC + " gk-di=1"), kernel)
+        kernel.read_bytes.return_value = (
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d\n"
+            b"GK3DI on=%d stage=%d rc=%d lc=%d\0"
+            b"gaokun_dynamic_island\0com.apple.MenuBarAgent\0com.apple.xpc.proxy\0"
+        )
+        package.validate_dynamic_island_options(package.effective(UBWC + " gk-di=1"), kernel)
+
     def test_selected_kernel_must_support_both_options(self):
         kernel = mock.Mock()
         package.validate_gpu_options(package.effective(M9), kernel)
