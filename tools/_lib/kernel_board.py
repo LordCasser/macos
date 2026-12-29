@@ -421,6 +421,12 @@ void native_legacy_display_late_probe(void) {
         require(version == "26C62" and os.environ.get("GK3_DEVICE") == "1"
                 and os.environ.get("GK3_BUILD_KIND") == "stable", "unexpected AKS build profile")
         code = stage_keychain(code, out)
+    else:
+        from gaokun_aks_state import stage_readonly_aks
+
+        code = stage_readonly_aks(
+            code, out, tree / "drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp"
+        )
     code = code.replace(release_os.BETA, version)
     compile(code, str(path), "exec")
     path.write_text(code)
