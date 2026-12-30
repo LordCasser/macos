@@ -1,55 +1,66 @@
-Read-only diagnostic registry for scoped read-only bindfs Launch Constraints (PID 1 sealed).
+Post-policy narrow AMFI on-system-volume exemption & diagnostics for scoped read-only bindfs Launch Constraints (PID 1 sealed).
 
 When an opt-in owner-built macOS system service bundle is bind-mounted
 read-only from the Data volume over /System during PID 1 init (before
-/sbin/launchd starts), AMFI's LaunchTypeSystemServicePolicy (launch type 1)
-evaluates the exec against native MACF launch-constraint policies.
+/sbin/launchd starts), every native MACF launch-constraint policy (AMFI and
+EndpointSecurity on macOS 27.3 26C62) evaluates the exec inside
+MAC_POLICY_ITERATE in security/mac_process.c:mac_proc_check_launch_constraints().
 
-Provide a minimal, write-once, PID-1-only single-slot diagnostic registry in
-bsd/kern/kern_exec.c paired with a strictly read-only post-policy observer in
-security/mac_process.c (mac_proc_check_launch_constraints):
+Upgrade the PID-1-sealed single-slot registry so that:
 
-  - Native MACF policies ALWAYS execute in full and retain 100% final decision
-    authority: gaokun_bindfs_launch_constraint_observe() runs strictly AFTER
-    MAC_POLICY_ITERATE and policy_fail handling, returns void, and never
-    modifies error or *reasonp. Any native MACF rejection remains fatal.
-  - Sealed unconditionally via gaokun_bindfs_lc_seal() inside
-    load_init_program_at_path() right before PID 1 execs /sbin/launchd, so
-    no slot can ever be registered or modified once userspace starts.
-  - Default-inactive: when nothing registers a slot during PID 1 init,
-    gaokun_bindfs_lc_active remains 0, mac_proc_check_launch_constraints()
-    behaves identically to upstream, and kern.gaokun_bindfs_lc reports
-    "GK3LC sealed=1 active=0 match=0 allow=0 deny=0 err=0".
-  - Registration fails closed unless called by PID 1 before sealing on a
-    read-only (MNT_RDONLY) bindfs mount with non-zero fileid and non-empty
-    identity (< 64 bytes).
-  - Matching fails closed unless sealed && active, prior MAC/CS checks
-    passed, the target vnode is a VREG on the exact registered read-only
-    bindfs mount with the exact captured va_fileid, the caller is either
-    PID 1 launchd (IMGPF_SPAWN) or a PID-1-spawned Apple platform
-    com.apple.xpc.proxy trampoline (IMGPF_EXEC) with
-    CS_LAUNCH_TYPE_SYSTEM_SERVICE, AND AMFI TrustCache has already validated
-    CS_VALID|CS_SIGNED, platform_binary, CS_VALIDATION_CATEGORY_PLATFORM,
-    and the exact registered bundle identity.
+  - Every native MACF policy ALWAYS executes: AMFI runs all of its checks
+    (launchTypeIsAllowed, TrustCache constraint category c[1], embedded
+    Self/Parent/Responsible c[2..4], SpawnAttr c[5], and final
+    LaunchTypeSystemServicePolicy c[8]), and EndpointSecurity plus any other
+    registered MACF policy ALWAYS run to completion and retain 100% veto
+    authority.
+  - Only when ALL of the following fail-closed invariants hold simultaneously
+    is AMFI's single kConstraintCategory6_Self volume violation exempted:
+      1. The registry slot is sealed && active (registered strictly by PID 1
+         before /sbin/launchd execs via gaokun_bindfs_lc_seal()).
+      2. The rejecting policy is strictly "AMFI" (never EndpointSecurity or
+         any other MACF policy) returning EPERM with the exact 26C62
+         kConstraintCategory6_Self failure prefix
+         ("Launch Constraint Violation, error info: c[8]p[1]m[1]e[6], "
+          "(Constraint not matched) launch type 1, failure proc [vc: 1]: ")
+         followed by a non-empty path.
+      3. Prior MAC/CS checks succeeded, the target vnode is a VREG on the
+         exact registered read-only (MNT_RDONLY) bindfs mount with the exact
+         captured va_fileid, the caller is PID 1 launchd (IMGPF_SPAWN) or a
+         PID-1-spawned Apple platform com.apple.xpc.proxy trampoline
+         (IMGPF_EXEC) with CS_LAUNCH_TYPE_SYSTEM_SERVICE, AND AMFI
+         TrustCache already validated CS_VALID|CS_SIGNED, platform_binary,
+         CS_VALIDATION_CATEGORY_PLATFORM, and the exact registered identity.
+  - When exempted, AMFI's fatal_failure_desc is freed via kfree_data() and
+    MAC_POLICY_ITERATE continues to all remaining policies without clearing
+    any error accumulated from earlier policies. Any non-AMFI denial OR any
+    other AMFI violation remains 100% fatal.
+  - Default-inactive (no production callers): when nothing registers a slot
+    during PID 1 init, active stays 0, mac_proc_check_launch_constraints()
+    is 100% upstream-identical, and kern.gaokun_bindfs_lc reports
+    "GK3LC sealed=1 active=0 match=0 exempt=0 allow=0 deny=0 err=0".
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9818,6 +9818,188 @@
+@@ -9818,6 +9818,227 @@
  	return error;
  }
  #endif
 +
 +/*
-+ * Scoped, write-once, PID-1-sealed read-only diagnostic registry for a single
++ * Scoped, write-once, PID-1-sealed Launch Constraint registry for a single
 + * read-only bindfs-mounted platform system service. Remains inactive
 + * (active=0) unless explicitly registered by PID 1 before /sbin/launchd execs.
-+ * Strictly observational: native MACF launch-constraint policies always run to
-+ * completion and retain final allow/deny authority.
++ * Native MACF policies always run; only AMFI's exact kConstraintCategory6_Self
++ * volume mismatch (c[8]p[1]m[1]e[6], launch type 1, vc: 1) may be exempted
++ * post-check while all other AMFI violations and all non-AMFI MACF policies
++ * (e.g. EndpointSecurity) retain 100% veto authority.
 + */
 +static volatile int gaokun_bindfs_lc_sealed = 0;
 +static volatile int gaokun_bindfs_lc_claimed = 0;
 +static volatile int gaokun_bindfs_lc_active = 0;
 +static volatile int gaokun_bindfs_lc_matched = 0;
++static volatile int gaokun_bindfs_lc_amfi_exempted = 0;
 +static volatile int gaokun_bindfs_lc_native_allowed = 0;
 +static volatile int gaokun_bindfs_lc_native_denied = 0;
 +static volatile int gaokun_bindfs_lc_last_native_err = 0;
@@ -64,12 +75,13 @@ security/mac_process.c (mac_proc_check_launch_constraints):
 +	if (req->newptr) {
 +		return EPERM;
 +	}
-+	char buf[128];
++	char buf[160];
 +	int n = snprintf(buf, sizeof(buf),
-+	    "GK3LC sealed=%d active=%d match=%d allow=%d deny=%d err=%d",
++	    "GK3LC sealed=%d active=%d match=%d exempt=%d allow=%d deny=%d err=%d",
 +	    __atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&gaokun_bindfs_lc_active, __ATOMIC_ACQUIRE),
 +	    __atomic_load_n(&gaokun_bindfs_lc_matched, __ATOMIC_RELAXED),
++	    __atomic_load_n(&gaokun_bindfs_lc_amfi_exempted, __ATOMIC_RELAXED),
 +	    __atomic_load_n(&gaokun_bindfs_lc_native_allowed, __ATOMIC_RELAXED),
 +	    __atomic_load_n(&gaokun_bindfs_lc_native_denied, __ATOMIC_RELAXED),
 +	    __atomic_load_n(&gaokun_bindfs_lc_last_native_err, __ATOMIC_RELAXED));
@@ -85,7 +97,7 @@ security/mac_process.c (mac_proc_check_launch_constraints):
 +SYSCTL_PROC(_kern, OID_AUTO, gaokun_bindfs_lc,
 +    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 +    NULL, 0, gaokun_bindfs_lc_sysctl, "A",
-+    "Gaokun3 scoped read-only bindfs launch constraint diagnostic status");
++    "Gaokun3 scoped read-only bindfs launch constraint status");
 +
 +void gaokun_bindfs_lc_seal(void);
 +void
@@ -201,9 +213,41 @@ security/mac_process.c (mac_proc_check_launch_constraints):
 +#endif
 +}
 +
-+void gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp, int native_error);
++bool gaokun_bindfs_launch_constraint_exempt_amfi(proc_t curp, struct image_params *imgp,
++    const char *policy_name, int step_err, const char *step_desc, size_t step_desc_len);
++bool
++gaokun_bindfs_launch_constraint_exempt_amfi(proc_t curp, struct image_params *imgp,
++    const char *policy_name, int step_err, const char *step_desc, size_t step_desc_len)
++{
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if (__atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE) != 1 ||
++	    __atomic_load_n(&gaokun_bindfs_lc_active, __ATOMIC_ACQUIRE) != 1) {
++		return false;
++	}
++	if (step_err != EPERM || policy_name == NULL || strcmp(policy_name, "AMFI") != 0) {
++		return false;
++	}
++	static const char kAmfiSysSvcVolPrefix[] =
++	    "Launch Constraint Violation, error info: c[8]p[1]m[1]e[6], "
++	    "(Constraint not matched) launch type 1, failure proc [vc: 1]: ";
++	const size_t prefix_len = sizeof(kAmfiSysSvcVolPrefix) - 1;
++	if (step_desc == NULL || step_desc_len <= prefix_len ||
++	    memcmp(step_desc, kAmfiSysSvcVolPrefix, prefix_len) != 0 ||
++	    step_desc[prefix_len] == '\0') {
++		return false;
++	}
++	return gaokun_bindfs_launch_constraint_match(curp, imgp);
++#else
++#pragma unused(curp, imgp, policy_name, step_err, step_desc, step_desc_len)
++	return false;
++#endif
++}
++
++void gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp,
++    int native_error, bool amfi_exempted);
 +void
-+gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp, int native_error)
++gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp,
++    int native_error, bool amfi_exempted)
 +{
 +	if (__atomic_load_n(&gaokun_bindfs_lc_sealed, __ATOMIC_ACQUIRE) != 1 ||
 +	    __atomic_load_n(&gaokun_bindfs_lc_active, __ATOMIC_ACQUIRE) != 1) {
@@ -213,6 +257,9 @@ security/mac_process.c (mac_proc_check_launch_constraints):
 +		return;
 +	}
 +	__atomic_fetch_add(&gaokun_bindfs_lc_matched, 1, __ATOMIC_RELAXED);
++	if (amfi_exempted) {
++		__atomic_fetch_add(&gaokun_bindfs_lc_amfi_exempted, 1, __ATOMIC_RELAXED);
++	}
 +	if (native_error == 0) {
 +		__atomic_fetch_add(&gaokun_bindfs_lc_native_allowed, 1, __ATOMIC_RELAXED);
 +	} else {
@@ -223,7 +270,7 @@ security/mac_process.c (mac_proc_check_launch_constraints):
  
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
-@@ -9901,6 +10083,7 @@
+@@ -9901,6 +10122,7 @@
  	 * the proc isn't running yet, it's stable.
  	 */
  	set_security_token(p, proc_ucred_unsafe(p));
@@ -233,13 +280,57 @@ security/mac_process.c (mac_proc_check_launch_constraints):
  }
 --- a/security/mac_process.c
 +++ b/security/mac_process.c
-@@ -1038,6 +1038,9 @@
+@@ -948,6 +948,9 @@
+ 	}
+ #endif
+ 
++	bool gaokun_bindfs_amfi_exempted = false;
++	extern bool gaokun_bindfs_launch_constraint_exempt_amfi(proc_t curp, struct image_params *imgp,
++	    const char *policy_name, int step_err, const char *step_desc, size_t step_desc_len);
+ 	MAC_POLICY_ITERATE({
+ 		mpo_proc_check_launch_constraints_t *hook = mpc->mpc_ops->mpo_proc_check_launch_constraints;
+ 		if (hook == NULL) {
+@@ -969,15 +972,28 @@
+ 		        lcd.launch_type = psa->psa_launch_type;
+ 		}
+ 
+-		error = mac_error_select(
+-			hook(curp, original_parent_id, responsible_pid,
+-			spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len), error);
++		char *step_desc = NULL;
++		size_t step_desc_len = 0;
++		int step_err = hook(curp, original_parent_id, responsible_pid,
++		    spawnattr, spawnattrlen, &lcd, &step_desc, &step_desc_len);
++		if (step_err != 0 &&
++		    gaokun_bindfs_launch_constraint_exempt_amfi(curp, imgp, mpc->mpc_name,
++		    step_err, step_desc, step_desc_len)) {
++		        if (step_desc_len > 0 && step_desc != NULL) {
++		                kfree_data(step_desc, step_desc_len);
++		        }
++		        gaokun_bindfs_amfi_exempted = true;
++		        continue;
++		}
++		error = mac_error_select(step_err, error);
+ 
+ 		/*
+ 		 * Early exit in case of failure in case we have multiple registered callers.
+ 		 * This is to avoid other MACF policies from stomping on each other's failure description
+ 		 */
+-		if (fatal_failure_desc_len) {
++		if (step_desc_len) {
++		        fatal_failure_desc = step_desc;
++		        fatal_failure_desc_len = step_desc_len;
+ 		        goto policy_fail;
+ 		}
+ 	});
+@@ -1038,6 +1054,10 @@
  	if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
  		kfree_data(fatal_failure_desc, fatal_failure_desc_len);
  	}
  
-+	extern void gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp, int native_error);
-+	gaokun_bindfs_launch_constraint_observe(curp, imgp, error);
++	extern void gaokun_bindfs_launch_constraint_observe(proc_t curp, struct image_params *imgp,
++	    int native_error, bool amfi_exempted);
++	gaokun_bindfs_launch_constraint_observe(curp, imgp, error, gaokun_bindfs_amfi_exempted);
 +
  	return error;
  }
