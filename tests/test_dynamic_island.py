@@ -410,6 +410,195 @@ class TestDynamicIslandPatcher(unittest.TestCase):
             self.assertEqual(saved["patch_version"], 6)
             self.assertEqual(len(saved["patch_sites"]), 97)
 
+    def _make_fake_codesign_env(self, root: Path):
+        arm64e = bytes(_make_synthetic_arm64e(subtype=2))
+        cd_payload = bytearray(64)
+        struct.pack_into(">II", cd_payload, 0, di.CSMAGIC_CODEDIRECTORY, len(cd_payload))
+        struct.pack_into(
+            ">IIIIIIIBBBB",
+            cd_payload,
+            8,
+            0x20400,
+            di.CS_ADHOC,
+            44,
+            44,
+            0,
+            0,
+            0x10000,
+            32,
+            di.CS_HASHTYPE_SHA256,
+            0,
+            di.ARM64E_PAGE_SHIFT,
+        )
+        ent_blob = struct.pack(">II", 0xFADE7171, 8)
+        der_blob = struct.pack(">II", 0xFADE7172, 8)
+        sb_hdr = 12 + 3 * 8
+        off_cd = sb_hdr
+        off_ent = off_cd + len(cd_payload)
+        off_der = off_ent + len(ent_blob)
+        sb_len = off_der + len(der_blob)
+        sb = (
+            struct.pack(">III", di.CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 3)
+            + struct.pack(">II", di.CSSLOT_CODEDIRECTORY, off_cd)
+            + struct.pack(">II", di.CSSLOT_ENTITLEMENTS, off_ent)
+            + struct.pack(">II", di.CSSLOT_DER_ENTITLEMENTS, off_der)
+            + bytes(cd_payload)
+            + ent_blob
+            + der_blob
+        )
+        expected_cdhash = hashlib.sha256(cd_payload).hexdigest()[:40]
+        ent_xml = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.private.test</key><true/></dict></plist>'
+
+        src_app = root / "src/MenuBarAgent.app"
+        (src_app / "Contents/MacOS").mkdir(parents=True)
+        (src_app / "Contents/_CodeSignature").mkdir(parents=True)
+        (src_app / di.INFO_PLIST_REL).write_bytes(
+            b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+            b'<key>CFBundleIdentifier</key><string>com.apple.MenuBarAgent</string>'
+            b'</dict></plist>'
+        )
+        (src_app / di.EXECUTABLE_REL).write_bytes(arm64e)
+        (src_app / di.CODE_RESOURCES_REL).write_bytes(b"<plist/>")
+
+        def fake_run(cmd, check=True, **kwargs):
+            if cmd[0] == "codesign" and "--force" in cmd:
+                dst_app = Path(cmd[-1])
+                dst_exe = dst_app / di.EXECUTABLE_REL
+                buf = bytearray(dst_exe.read_bytes())
+                cs_off = len(buf)
+                buf.extend(sb)
+                struct.pack_into("<6I", buf, 0, di.MH_MAGIC_64, di.CPU_TYPE_ARM64, 0x80000002, 2, 1, 16)
+                struct.pack_into("<IIII", buf, 32, di.LC_CODE_SIGNATURE, 16, cs_off, len(sb))
+                dst_exe.write_bytes(bytes(buf))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def fake_check_output(cmd, **kwargs):
+            if "--entitlements" in cmd:
+                return ent_xml
+            if "-dvvv" in cmd:
+                return (
+                    f"Identifier={di.BUNDLE_ID}\n"
+                    "Format=app bundle with Mach-O thin (arm64e)\n"
+                    "Signature=adhoc\n"
+                    f"CDHash={expected_cdhash}\n"
+                )
+            raise AssertionError(f"unexpected check_output: {cmd}")
+
+        return src_app, fake_run, fake_check_output
+
+    def test_build_bundle_refuses_unmanaged_dir_and_symlinks_without_deletion(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_app, fake_run, fake_check_output = self._make_fake_codesign_env(root)
+
+            # 1. Ordinary non-empty directory with unrelated files must be rejected and untouched.
+            unmanaged = root / "unrelated"
+            unmanaged.mkdir()
+            keep = unmanaged / "keep.txt"
+            keep.write_text("precious-user-data\n")
+
+            # 2. Managed-looking directory that also holds an unrelated file must be rejected.
+            mixed = root / "mixed"
+            mixed.mkdir()
+            (mixed / di.MANIFEST_NAME).write_text(json.dumps({"bundle_id": di.BUNDLE_ID}))
+            mixed_keep = mixed / "notes.txt"
+            mixed_keep.write_text("do-not-delete\n")
+
+            # 3. Directory with MenuBarAgent.app but missing dynamic-island.json must be rejected.
+            no_manifest = root / "no-manifest"
+            (no_manifest / "MenuBarAgent.app").mkdir(parents=True)
+            (no_manifest / "MenuBarAgent.app/sentinel").write_text("keep\n")
+
+            # 4. Directory with foreign dynamic-island.json must be rejected.
+            foreign = root / "foreign"
+            foreign.mkdir()
+            (foreign / di.MANIFEST_NAME).write_text(json.dumps({"bundle_id": "com.example.other"}))
+
+            # 5. Symlink pointing to an existing directory (and dangling symlink) must be rejected.
+            link_to_dir = root / "link-out"
+            link_to_dir.symlink_to(unmanaged)
+            dangling_link = root / "dangling-out"
+            dangling_link.symlink_to(root / "nonexistent-target")
+
+            # 6. Regular file as output path must be rejected.
+            reg_file = root / "not-a-dir"
+            reg_file.write_text("file-content\n")
+
+            with (
+                mock.patch.object(di.sp, "run", side_effect=fake_run),
+                mock.patch.object(di.sp, "check_output", side_effect=fake_check_output),
+                mock.patch.object(di.shutil, "which", return_value=None),
+                mock.patch.object(di.shutil, "rmtree", side_effect=AssertionError("rmtree must not be called")),
+            ):
+                with self.assertRaisesRegex(ValueError, "unmanaged output directory"):
+                    di.build_bundle(src_app, unmanaged)
+                with self.assertRaisesRegex(ValueError, "unmanaged output directory"):
+                    di.build_bundle(src_app, mixed)
+                with self.assertRaisesRegex(ValueError, f"missing {di.MANIFEST_NAME}"):
+                    di.build_bundle(src_app, no_manifest)
+                with self.assertRaisesRegex(ValueError, f"foreign {di.MANIFEST_NAME}"):
+                    di.build_bundle(src_app, foreign)
+                with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                    di.build_bundle(src_app, link_to_dir)
+                with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                    di.build_bundle(src_app, dangling_link)
+                with self.assertRaisesRegex(ValueError, "not a directory"):
+                    di.build_bundle(src_app, reg_file)
+
+            self.assertEqual(keep.read_text(), "precious-user-data\n")
+            self.assertEqual(mixed_keep.read_text(), "do-not-delete\n")
+            self.assertTrue((no_manifest / "MenuBarAgent.app/sentinel").is_file())
+            self.assertTrue(link_to_dir.is_symlink())
+            self.assertTrue(dangling_link.is_symlink())
+            self.assertEqual(reg_file.read_text(), "file-content\n")
+
+    def test_build_bundle_overwrites_managed_dir_and_rolls_back_on_publish_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_app, fake_run, fake_check_output = self._make_fake_codesign_env(root)
+            out_dir = root / "managed-out"
+            out_dir.mkdir()  # Empty directory is permitted.
+
+            with (
+                mock.patch.object(di.sp, "run", side_effect=fake_run),
+                mock.patch.object(di.sp, "check_output", side_effect=fake_check_output),
+                mock.patch.object(di.shutil, "which", return_value=None),
+            ):
+                di.build_bundle(src_app, out_dir)
+
+                # Mark previous managed output with a distinct valid manifest sentinel.
+                prev_manifest = json.loads((out_dir / di.MANIFEST_NAME).read_text())
+                prev_manifest["patch_version"] = 5
+                (out_dir / di.MANIFEST_NAME).write_text(json.dumps(prev_manifest, indent=2) + "\n")
+                prev_module = (out_dir / di.MODULE_NAME).read_bytes()
+                prev_sums = (out_dir / "SHA256SUMS").read_text()
+
+                # Simulate rename failure when swapping stage -> out_dir after backup is moved aside.
+                real_rename = os.rename
+                resolved_out = out_dir.resolve()
+
+                def flaky_rename(src_p, dst_p):
+                    if Path(dst_p) == resolved_out and Path(src_p).name == "out":
+                        raise OSError("simulated publish rename failure")
+                    return real_rename(src_p, dst_p)
+
+                with mock.patch.object(di.os, "rename", side_effect=flaky_rename):
+                    with self.assertRaisesRegex(OSError, "simulated publish rename failure"):
+                        di.build_bundle(src_app, out_dir)
+
+                # Previous managed output must be restored intact after failed publish.
+                self.assertTrue(out_dir.is_dir())
+                restored = json.loads((out_dir / di.MANIFEST_NAME).read_text())
+                self.assertEqual(restored["patch_version"], 5)
+                self.assertEqual((out_dir / di.MODULE_NAME).read_bytes(), prev_module)
+                self.assertEqual((out_dir / "SHA256SUMS").read_text(), prev_sums)
+                self.assertTrue((out_dir / "MenuBarAgent.app" / di.EXECUTABLE_REL).is_file())
+
+                # Subsequent clean rebuild replaces the prior managed output cleanly.
+                updated = di.build_bundle(src_app, out_dir)
+                self.assertEqual(updated["patch_version"], 6)
+                self.assertEqual(json.loads((out_dir / di.MANIFEST_NAME).read_text())["patch_version"], 6)
+
 
 class TestDynamicIslandTrustCache(unittest.TestCase):
     def test_module_format_and_parity_with_unixnu_script(self):
@@ -525,9 +714,9 @@ class TestDynamicIslandTrustCache(unittest.TestCase):
             self.assertEqual(exported_tc, di.append_module_to_trustcache(base_tc, di_mod))
             self.assertEqual(wifi_tc.read_bytes(), base_tc)
 
-            # 3. Also succeed when candidate already has staged DynamicIsland.trustcache matching Wifi.trustcache.
-            staged_tc = folder / di.TRUST_NAME
-            staged_tc.write_bytes(exported_tc)
+            # 3. Also succeed when candidate already has per-base staged trustcache matching Wifi.trustcache.
+            staged_wifi = folder / di.staged_trust_name("Wifi.trustcache")
+            staged_wifi.write_bytes(exported_tc)
             dest_staged = base / "export-staged"
             cmd_staged = ["esp_export", "--output", str(dest_staged), "--package", folder.name, "--boot-args", "gk-di=1"]
             for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
@@ -536,9 +725,9 @@ class TestDynamicIslandTrustCache(unittest.TestCase):
                 esp_export.main()
             self.assertEqual((dest_staged / "kernel-d31.macho.trustcache").read_bytes(), exported_tc)
 
-            # 4. Reject mismatched staged DynamicIsland.trustcache (stale base) unless --dynamic-island is passed.
+            # 4. Reject mismatched staged trustcache (stale base) unless --dynamic-island is passed.
             other_base = _make_minimal_trustcache([di.build_trust_module(["2222222222222222222222222222222222222222"])])
-            staged_tc.write_bytes(di.append_module_to_trustcache(other_base, di_mod))
+            staged_wifi.write_bytes(di.append_module_to_trustcache(other_base, di_mod))
             dest_mismatch = base / "export-mismatch"
             cmd_mismatch = ["esp_export", "--output", str(dest_mismatch), "--package", folder.name, "--boot-args", "gk-di=1"]
             for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
@@ -548,11 +737,60 @@ class TestDynamicIslandTrustCache(unittest.TestCase):
                     esp_export.main()
             self.assertFalse(dest_mismatch.exists())
 
-    def test_stage_dynamic_island_trust_leaves_base_untouched(self):
-        cd_base = "1111111111111111111111111111111111111111"
+            # 5. Reject contradictory --dynamic-island when gk-di is omitted, no --boot-args, or gk-di=0.
+            for label, boot_args, eff in (
+                ("no-boot-args", None, {}),
+                ("omitted-flag", "gk3=1", {"gaokun-wifi": "5"}),
+                ("explicit-off", "gk3=1 gk-di=0", {"gaokun-wifi": "5", "gk-di": "0"}),
+            ):
+                pkg.effective.return_value = eff
+                dest_contra = base / f"export-contra-{label}"
+                cmd_contra = ["esp_export", "--output", str(dest_contra), "--package", folder.name, "--dynamic-island", str(di_dir)]
+                if boot_args is not None:
+                    cmd_contra += ["--boot-args", boot_args]
+                for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                    cmd_contra += [opt, str(stub)]
+                with self.subTest(case=label), mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_contra):
+                    with self.assertRaisesRegex(SystemExit, "--dynamic-island requires gk-di=1"):
+                        esp_export.main()
+                self.assertFalse(dest_contra.exists())
+
+            # 6. Disabled export (gk-di=0 or omitted) WITHOUT --dynamic-island preserves original base trustcache
+            #    even when staged DynamicIsland.*.trustcache files exist in the candidate folder.
+            staged_wifi.write_bytes(exported_tc)
+            for label, boot_args, eff in (
+                ("omitted", "gk3=1", {"gaokun-wifi": "5"}),
+                ("disabled", "gk3=1 gk-di=0", {"gaokun-wifi": "5", "gk-di": "0"}),
+            ):
+                pkg.effective.return_value = eff
+                off_menu = (
+                    '[[driver]]\npath = "Drivers/Gaokun3SlBounce.efi"\n'
+                    '[[driver]]\npath = "Drivers/DarwinBoot.efi"\n'
+                    '[[entry]]\ntitle = "Gaokun - D39"\npath = "Payloads/kernel-d31.macho"\n'
+                    f'args = "-v keepsyms=1 {boot_args}"\n'
+                ).encode()
+                pkg.menu.return_value = off_menu
+                dest_off = base / f"export-off-{label}"
+                cmd_off = ["esp_export", "--output", str(dest_off), "--package", folder.name, "--boot-args", boot_args]
+                for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                    cmd_off += [opt, str(stub)]
+                with self.subTest(off_case=label), mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_off):
+                    esp_export.main()
+                self.assertEqual((dest_off / "kernel-d31.macho.trustcache").read_bytes(), base_tc)
+
+    def test_stage_dynamic_island_trust_multi_menu_and_export_consistency(self):
+        cd_desktop = "1111111111111111111111111111111111111111"
+        cd_osk = "2222222222222222222222222222222222222222"
+        cd_wifi = "4444444444444444444444444444444444444444"
         cd_di = "37ed48e10105c2842cda0cdcce9259e41348626f"
-        base_tc = _make_minimal_trustcache([di.build_trust_module([cd_base])])
+        m_desktop = di.build_trust_module([cd_desktop])
+        m_osk = di.build_trust_module([cd_osk])
+        m_wifi = di.build_trust_module([cd_wifi])
         di_mod = di.build_trust_module([cd_di])
+
+        tc_desktop = _make_minimal_trustcache([m_desktop])
+        tc_keyboard = _make_minimal_trustcache([m_desktop, m_osk])
+        tc_wifi = _make_minimal_trustcache([m_desktop, m_osk, m_wifi])
 
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -561,32 +799,143 @@ class TestDynamicIslandTrustCache(unittest.TestCase):
             layout.write_text(json.dumps(dict(volumes, bytes=4096)))
             folder = work / "cand"
             folder.mkdir()
-            (folder / "Wifi.trustcache").write_bytes(base_tc)
-            (folder / "Desktop.trustcache").write_bytes(base_tc)
+            (folder / "kernel.macho").write_bytes(b"stub-kernel")
+            (folder / "Desktop.trustcache").write_bytes(tc_desktop)
+            (folder / "Keyboard.trustcache").write_bytes(tc_keyboard)
+            (folder / "Wifi.trustcache").write_bytes(tc_wifi)
             mod_dir = work / "di"
             mod_dir.mkdir()
             (mod_dir / di.MODULE_NAME).write_bytes(di_mod)
 
+            # Stage via device_package.stage_dynamic_island_trust() with real service_trust() routing.
             env = dict(os.environ, GK3_OS="26C62", GK3_APFS_LAYOUT=str(layout))
             subprocess.run(
                 [
                     sys.executable, "-B", "-c",
-                    f"import sys; from pathlib import Path; sys.path.insert(0, {str(ROOT / 'tools/_lib')!r}); "
-                    "import device_package as dp\n"
-                    f"out = dp.stage_dynamic_island_trust(Path({str(folder)!r}), Path({str(mod_dir)!r}))\n"
-                    "assert out.name == 'DynamicIsland.trustcache'\n",
+                    f"import sys; from pathlib import Path; from unittest import mock\n"
+                    f"sys.path.insert(0, {str(ROOT / 'tools/_lib')!r})\n"
+                    "import device_package as dp, osk\n"
+                    "from wifi import services as wifi_services\n"
+                    "with mock.patch.object(osk, 'validate_cache'), mock.patch.object(wifi_services, 'validate'):\n"
+                    f"    staged = dp.stage_dynamic_island_trust(Path({str(folder)!r}), Path({str(mod_dir)!r}))\n"
+                    "    names = [p.name for p in staged]\n"
+                    "    assert names == ['DynamicIsland.Desktop.trustcache', 'DynamicIsland.Keyboard.trustcache', 'DynamicIsland.Wifi.trustcache'], names\n"
+                    f"    single = dp.stage_dynamic_island_trust(Path({str(folder)!r}), Path({str(mod_dir)!r}), selected={{'gaokun-osk': '1'}})\n"
+                    "    assert [p.name for p in single] == ['DynamicIsland.Keyboard.trustcache']\n",
                 ],
                 env=env,
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual((folder / "Wifi.trustcache").read_bytes(), base_tc)
-            self.assertEqual((folder / "Desktop.trustcache").read_bytes(), base_tc)
-            self.assertEqual(
-                (folder / di.TRUST_NAME).read_bytes(),
-                di.append_module_to_trustcache(base_tc, di_mod),
+
+            # Base trustcaches must stay byte-identical and each per-base sidecar must match its own base.
+            self.assertEqual((folder / "Desktop.trustcache").read_bytes(), tc_desktop)
+            self.assertEqual((folder / "Keyboard.trustcache").read_bytes(), tc_keyboard)
+            self.assertEqual((folder / "Wifi.trustcache").read_bytes(), tc_wifi)
+            expected_by_base = {
+                "Desktop.trustcache": di.append_module_to_trustcache(tc_desktop, di_mod),
+                "Keyboard.trustcache": di.append_module_to_trustcache(tc_keyboard, di_mod),
+                "Wifi.trustcache": di.append_module_to_trustcache(tc_wifi, di_mod),
+            }
+            for base_name, exp_bytes in expected_by_base.items():
+                self.assertEqual((folder / di.staged_trust_name(base_name)).read_bytes(), exp_bytes)
+
+            # Exporting Desktop-only, Keyboard-only, and Wi-Fi gk-di=1 menus from the SAME candidate
+            # must all succeed cleanly without --dynamic-island when all three base files coexist.
+            root = work / "pkg"
+            root.mkdir()
+            stub = work / "stub"
+            stub.write_bytes(b"x")
+            (root / "kernel-d31.macho").write_bytes(
+                b"gk-di\0GK3DI on=1 stage=%d rc=%d\n"
+                b"GK3DI on=%d stage=%d rc=%d lc=%d\0"
+                b"gaokun_dynamic_island\0com.apple.MenuBarAgent\0com.apple.xpc.proxy\0"
             )
+            menu = (
+                '[[driver]]\npath = "Drivers/Gaokun3SlBounce.efi"\n'
+                '[[driver]]\npath = "Drivers/DarwinBoot.efi"\n'
+                '[[entry]]\ntitle = "Gaokun - D39"\npath = "Payloads/kernel-d31.macho"\n'
+                'args = "-v keepsyms=1 gk-di=1"\n'
+            ).encode()
+            (root / "unixnu.toml").write_bytes(menu)
+
+            pkg = mock.Mock(OUT=work, MENU="unixnu.toml", D31="kernel-d31.macho", DYNAMIC_ISLAND="gk-di")
+            pkg.package.return_value = root, {}
+            pkg.menu.return_value = menu
+
+            def fake_service_trust(cand_folder, sel):
+                if sel.get("gaokun-wifi") == "5":
+                    return cand_folder / "Wifi.trustcache"
+                if sel.get("gaokun-osk") == "1":
+                    return cand_folder / "Keyboard.trustcache"
+                return cand_folder / "Desktop.trustcache"
+
+            pkg.service_trust.side_effect = fake_service_trust
+
+            for label, eff, base_name in (
+                ("desktop", {"gk-di": "1"}, "Desktop.trustcache"),
+                ("keyboard", {"gaokun-osk": "1", "gk-di": "1"}, "Keyboard.trustcache"),
+                ("wifi", {"gaokun-wifi": "5", "gk-di": "1"}, "Wifi.trustcache"),
+            ):
+                pkg.effective.return_value = eff
+                dest = work / f"exp-{label}"
+                cmd = ["esp_export", "--output", str(dest), "--package", folder.name, "--boot-args", "gk-di=1"]
+                for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                    cmd += [opt, str(stub)]
+                with self.subTest(menu=label), mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd):
+                    esp_export.main()
+                self.assertEqual((dest / "kernel-d31.macho.trustcache").read_bytes(), expected_by_base[base_name])
+
+            # Tampering Desktop sidecar with Wifi-based trustcache must still be rejected on Desktop export.
+            (folder / di.staged_trust_name("Desktop.trustcache")).write_bytes(expected_by_base["Wifi.trustcache"])
+            pkg.effective.return_value = {"gk-di": "1"}
+            dest_bad = work / "exp-desktop-bad"
+            cmd_bad = ["esp_export", "--output", str(dest_bad), "--package", folder.name, "--boot-args", "gk-di=1"]
+            for opt in ("--loader", "--darwinboot", "--slbounce", "--tcblaunch"):
+                cmd_bad += [opt, str(stub)]
+            with mock.patch.dict(sys.modules, {"device_package": pkg}), mock.patch.object(sys, "argv", cmd_bad):
+                with self.assertRaisesRegex(SystemExit, "does not match selected trustcache Desktop.trustcache"):
+                    esp_export.main()
+            self.assertFalse(dest_bad.exists())
+
+    def test_build_kernel_rejects_dynamic_island_with_non_stable_variants(self):
+        import build_kernel
+
+        cd_di = "37ed48e10105c2842cda0cdcce9259e41348626f"
+        di_mod = di.build_trust_module([cd_di])
+        with tempfile.TemporaryDirectory() as td:
+            di_dir = Path(td) / "di"
+            di_dir.mkdir()
+            (di_dir / di.MODULE_NAME).write_bytes(di_mod)
+
+            for variant in ("display-irq", "usb-report"):
+                for extra in ([], ["--package-only"]):
+                    argv = ["build_kernel.py", "--skip-wifi", "--variant", variant, "--dynamic-island", str(di_dir), *extra]
+                    with (
+                        self.subTest(variant=variant, extra=extra),
+                        mock.patch.object(build_kernel, "_run_lib") as run_lib,
+                        mock.patch.object(sys, "argv", argv),
+                    ):
+                        with self.assertRaises(SystemExit) as ctx:
+                            build_kernel.main()
+                        self.assertEqual(ctx.exception.code, 2)
+                        run_lib.assert_not_called()
+
+            # Default (no --variant) and explicit --variant stable continue to work cleanly.
+            for extra_variant in ([], ["--variant", "stable"]):
+                argv = ["build_kernel.py", "--skip-wifi", *extra_variant, "--dynamic-island", str(di_dir)]
+                with (
+                    self.subTest(allowed_variant=extra_variant),
+                    mock.patch.object(build_kernel, "_run_lib") as run_lib,
+                    mock.patch.object(sys, "argv", argv),
+                ):
+                    build_kernel.main()
+                expected_dev = ("device.py", *extra_variant)
+                self.assertEqual(
+                    [c.args for c in run_lib.call_args_list],
+                    [expected_dev, ("device_package.py", "--dynamic-island", str(di_dir))],
+                )
 
 
 class TestDynamicIslandKernelOverlay(unittest.TestCase):

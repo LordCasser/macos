@@ -742,11 +742,13 @@ def validate_dynamic_island_options(selected, kernel):
     )
 
 
-def stage_dynamic_island_trust(folder, module_source):
-    """Append a validated MenuBarAgent.module onto the candidate's trustcache sidecar.
+def stage_dynamic_island_trust(folder, module_source, *, selected=None):
+    """Append a validated MenuBarAgent.module onto matching candidate trustcache sidecars.
 
-    Leaves Desktop.trustcache, Keyboard.trustcache, Wifi.trustcache, and the
-    default package directory completely untouched so default builds stay
+    Uses service_trust(folder, ...) so each menu combination (Desktop, Keyboard,
+    Wifi) gets an exact base-matched DynamicIsland.<Base>.trustcache sidecar,
+    while leaving Desktop.trustcache, Keyboard.trustcache, Wifi.trustcache, and
+    the default package directory completely untouched so default builds stay
     bit-identical.
     """
     import dynamic_island as di
@@ -754,19 +756,31 @@ def stage_dynamic_island_trust(folder, module_source):
     mod_path = di.resolve_module_path(Path(module_source))
     module_bytes = mod_path.read_bytes()
     _, cdhashes = di.parse_trust_module(module_bytes)
-    base = next(
-        (folder / name for name in ("Wifi.trustcache", osk.TRUST, "Desktop.trustcache")
-         if (folder / name).is_file()),
-        None,
-    )
-    require(base is not None, "candidate lacks a base trustcache")
-    merged = di.append_module_to_trustcache(base.read_bytes(), module_bytes)
-    dest = folder / di.TRUST_NAME
-    tmp = dest.with_suffix(".new")
-    tmp.write_bytes(merged)
-    tmp.replace(dest)
-    print(f"Staged {dest} ({base.name} + {mod_path.name}, cdhash={','.join(cdhashes)})")
-    return dest
+    if selected is not None:
+        bases = [service_trust(folder, selected)]
+    else:
+        bases = []
+        for menu_opts, expected_name in (
+            ({}, "Desktop.trustcache"),
+            ({OSK: "1"}, osk.TRUST),
+            ({WIFI_PROBE: "5"}, "Wifi.trustcache"),
+        ):
+            if not (folder / expected_name).is_file():
+                continue
+            base = service_trust(folder, menu_opts)
+            if base not in bases:
+                bases.append(base)
+    require(bases, "candidate lacks a base trustcache")
+    staged = []
+    for base in bases:
+        merged = di.append_module_to_trustcache(base.read_bytes(), module_bytes)
+        dest = folder / di.staged_trust_name(base.name)
+        tmp = dest.with_suffix(".new")
+        tmp.write_bytes(merged)
+        tmp.replace(dest)
+        staged.append(dest)
+        print(f"Staged {dest} ({base.name} + {mod_path.name}, cdhash={','.join(cdhashes)})")
+    return tuple(staged)
 
 
 def requires_mp_probe(selected):

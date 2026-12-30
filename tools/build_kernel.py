@@ -45,21 +45,23 @@ def main() -> None:
     ap.add_argument("--iris-arp-check",action="store_true",help="add a root-only one-shot memory ownership test")
     ap.add_argument("--iris-encode","--iris-avc",dest="iris_avc", action="store_true", help="enable the Gen1 H.264 and HEVC VideoToolbox encoders")
     ap.add_argument("--dynamic-island", type=Path, default=None,
-                    help="opt-in MenuBarAgent.module (or .build/dynamic-island dir) to append to DynamicIsland.trustcache")
+                    help="opt-in MenuBarAgent.module (or .build/dynamic-island dir) to stage DynamicIsland.<base>.trustcache sidecars")
     args = ap.parse_args()
     if args.iris_avc and (not args.iris_vt or args.iris_arp_check):
         ap.error("--iris-avc requires --iris-vt and excludes --iris-arp-check")
     if args.iris_arp_check and not args.iris_vt:
         ap.error("--iris-arp-check requires --iris-vt")
+    if args.assertions and args.package_only:
+        ap.error("--assertions requires building the kernel")
+    if args.dynamic_island is not None and (args.system_keychain or args.assertions):
+        ap.error("--dynamic-island is not combined with --system-keychain or --assertions")
+    if args.dynamic_island is not None and args.variant not in (None, "stable"):
+        ap.error("--dynamic-island requires the default stable variant")
     if args.dynamic_island is not None:
         import dynamic_island as di
 
         mod_path = di.resolve_module_path(args.dynamic_island)
         di.parse_trust_module(mod_path.read_bytes())
-    if args.assertions and args.package_only:
-        ap.error("--assertions requires building the kernel")
-    if args.dynamic_island is not None and (args.system_keychain or args.assertions):
-        ap.error("--dynamic-island is not combined with --system-keychain or --assertions")
     if args.system_keychain and (args.package_only or args.variant not in (None, "stable")
                                  or os.environ.get("GK3_OS", "26C62") != "26C62"):
         ap.error("--system-keychain requires a full stable 26C62 build")

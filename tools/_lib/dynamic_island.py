@@ -65,8 +65,17 @@ CODE_RESOURCES_REL = Path("Contents/_CodeSignature/CodeResources")
 MODULE_NAME = "MenuBarAgent.module"
 MANIFEST_NAME = "dynamic-island.json"
 TRUST_NAME = "DynamicIsland.trustcache"
+MANAGED_OUTPUT_ENTRIES = frozenset({"MenuBarAgent.app", MODULE_NAME, MANIFEST_NAME, "SHA256SUMS"})
 TARGET_DATA_PATH = "/private/var/gaokun3/dynamic-island/MenuBarAgent.app"
 SYSTEM_APP_PATH = "/System/Library/CoreServices/MenuBarAgent.app"
+
+
+def staged_trust_name(base_name: str) -> str:
+    """Return the per-base staged Dynamic Island trustcache filename."""
+    name = Path(base_name).name
+    if not name.endswith(".trustcache") or name == ".trustcache":
+        raise ValueError(f"unexpected base trustcache filename: {base_name!r}")
+    return f"DynamicIsland.{name}"
 
 FAT_MAGIC = 0xCAFEBABE
 FAT_MAGIC_64 = 0xCAFEBABF
@@ -1093,10 +1102,69 @@ def _normalize_bundle_permissions(app_dir: Path, exe_path: Path) -> None:
                 os.chmod(p, 0o644)
 
 
+def _validate_existing_output_dir(out_dir: Path) -> None:
+    """Refuse symlinks, non-directories, and non-empty unmanaged directories."""
+    if out_dir.is_symlink():
+        raise ValueError(f"output directory must not be a symlink: {out_dir}")
+    if not out_dir.exists():
+        return
+    if not out_dir.is_dir():
+        raise ValueError(f"output path exists and is not a directory: {out_dir}")
+    entries = list(out_dir.iterdir())
+    if not entries:
+        return
+    entry_names = {entry.name for entry in entries}
+    unexpected = sorted(entry_names - MANAGED_OUTPUT_ENTRIES)
+    if unexpected:
+        raise ValueError(
+            f"refusing to overwrite non-empty unmanaged output directory {out_dir} "
+            f"(unexpected entries: {', '.join(unexpected)})"
+        )
+    for entry in entries:
+        if entry.is_symlink():
+            raise ValueError(f"refusing to overwrite output directory containing symlink entry: {entry}")
+    manifest_path = out_dir / MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise ValueError(
+            f"refusing to overwrite non-empty output directory {out_dir} missing {MANIFEST_NAME}"
+        )
+    try:
+        existing_manifest = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"refusing to overwrite output directory {out_dir} with unreadable {MANIFEST_NAME}: {exc}"
+        ) from exc
+    if not isinstance(existing_manifest, dict) or existing_manifest.get("bundle_id") != BUNDLE_ID:
+        raise ValueError(
+            f"refusing to overwrite output directory {out_dir} with foreign {MANIFEST_NAME}"
+        )
+
+
+def _resolve_safe_output_dir(src: Path, output_dir: Path) -> Path:
+    """Resolve output_dir's parent without dereferencing a symlink at output_dir itself."""
+    raw_out = Path(output_dir).expanduser()
+    if raw_out.is_symlink():
+        raise ValueError(f"output directory must not be a symlink: {raw_out}")
+    if raw_out.name in ("", ".", ".."):
+        out_dir = raw_out.resolve()
+    else:
+        out_dir = raw_out.parent.resolve() / raw_out.name
+    if out_dir == out_dir.parent:
+        raise ValueError(f"refusing to use filesystem root as output directory: {out_dir}")
+    if out_dir.is_symlink():
+        raise ValueError(f"output directory must not be a symlink: {out_dir}")
+    if src == out_dir or src.is_relative_to(out_dir) or out_dir.is_relative_to(src):
+        raise ValueError("output directory must be distinct from source MenuBarAgent.app")
+    _validate_existing_output_dir(out_dir)
+    return out_dir
+
+
 def build_bundle(source_app: Path, output_dir: Path) -> dict:
     """Patch, re-sign, and verify a local 26C62 MenuBarAgent.app into output_dir.
 
-    Never mutates source_app. Emits:
+    Never mutates source_app. Refuses symlink targets and non-empty unmanaged
+    directories, and restores any previous managed output if publish fails.
+    Emits:
       - output_dir/MenuBarAgent.app
       - output_dir/MenuBarAgent.module
       - output_dir/dynamic-island.json
@@ -1109,6 +1177,8 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
     src_plist = src / INFO_PLIST_REL
     if not src_exe.is_file() or not src_plist.is_file():
         raise ValueError(f"incomplete MenuBarAgent.app bundle: {src}")
+
+    out_dir = _resolve_safe_output_dir(src, output_dir)
 
     info = plistlib.loads(src_plist.read_bytes())
     if info.get("CFBundleIdentifier") != BUNDLE_ID:
@@ -1123,9 +1193,6 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
     arm64e_orig_sha256 = hashlib.sha256(arm64e_orig).hexdigest()
     patched_arm64e = patch_arm64e_binary(arm64e_orig)
 
-    out_dir = Path(output_dir).expanduser().resolve()
-    if src == out_dir or src.is_relative_to(out_dir) or out_dir.is_relative_to(src):
-        raise ValueError("output directory must be distinct from source MenuBarAgent.app")
     out_dir.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".di-stage-", dir=out_dir.parent) as tmp:
@@ -1237,8 +1304,19 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
         ]
         (stage / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n")
 
+        _validate_existing_output_dir(out_dir)
+        backup: Path | None = None
         if out_dir.exists():
-            shutil.rmtree(out_dir)
-        stage.rename(out_dir)
+            backup = Path(tmp) / "prev"
+            os.rename(out_dir, backup)
+        try:
+            os.rename(stage, out_dir)
+        except BaseException:
+            if backup is not None and backup.exists() and not out_dir.exists():
+                try:
+                    os.rename(backup, out_dir)
+                except OSError:
+                    pass
+            raise
 
     return manifest

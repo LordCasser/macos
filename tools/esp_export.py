@@ -236,7 +236,11 @@ def main() -> None:
     trust = device_package.service_trust(device_package.OUT / name, opts) if args.boot_args else None
     di_trust_bytes = None
     di_enabled = opts.get(getattr(device_package, "DYNAMIC_ISLAND", "gk-di")) == "1"
-    if args.dynamic_island is not None or di_enabled:
+    require(
+        args.dynamic_island is None or di_enabled,
+        "--dynamic-island requires gk-di=1 in --boot-args",
+    )
+    if di_enabled:
         import dynamic_island as di  # noqa: E402
 
         base_trust_path = trust if trust is not None else (root / (device_package.D31 + ".trustcache"))
@@ -245,7 +249,9 @@ def main() -> None:
             mod_path = di.resolve_module_path(args.dynamic_island)
             di_trust_bytes = di.append_module_to_trustcache(base_trust_path.read_bytes(), mod_path.read_bytes())
         else:
-            staged = device_package.OUT / name / di.TRUST_NAME
+            per_base = device_package.OUT / name / di.staged_trust_name(base_trust_path.name)
+            legacy = device_package.OUT / name / di.TRUST_NAME
+            staged = per_base if per_base.is_file() else legacy
             require(
                 staged.is_file(),
                 "gk-di=1 requires --dynamic-island <module-or-dir> (or a candidate built with --dynamic-island)",
@@ -255,7 +261,7 @@ def main() -> None:
             staged_mods = di.parse_trustcache_bundle(staged_bytes)
             require(
                 len(staged_mods) == len(base_mods) + 1 and staged_mods[:-1] == base_mods,
-                f"{di.TRUST_NAME} does not match selected trustcache {base_trust_path.name}; pass --dynamic-island",
+                f"{staged.name} does not match selected trustcache {base_trust_path.name}; pass --dynamic-island",
             )
             di.parse_trust_module(staged_mods[-1])
             di_trust_bytes = staged_bytes
