@@ -206,6 +206,13 @@ public:
 
     const GaokunNvme::Report &reportSnapshot() const;
 
+    void wakeWorker() {
+        if (!lock) return;
+        IOLockLock(lock);
+        if (online) IOLockWakeup(lock, &head, true);
+        IOLockUnlock(lock);
+    }
+
     struct NoopSmartPoller {
         static bool inFlight() { return false; }
         static bool dueNow() { return false; }

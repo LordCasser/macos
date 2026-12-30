@@ -76,6 +76,7 @@ bool gaokun_desktop_live(void);
 extern uint32_t gk_present[6];
 #if GK3_MAIN
 extern volatile uint32_t native_adreno_client_stats[5][6];
+extern volatile uint32_t gaokun_import_unlock_stats[6];
 extern volatile uint64_t native_adreno_submit_phase[7],native_adreno_cache_stats[5];
 extern uint32_t gk_query[4];
 extern volatile uint32_t native_adreno_io_coherent,native_adreno_coherent_skips[4];
@@ -116,13 +117,13 @@ Desktop *desktop;
 Desktop *published;
 IOService *publishedAcc;
 perfstats::Tracker perfTracker{};
-void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
+void publishPerfStats(const perfstats::Interval &interval, bool busyValid, uint32_t recoveries, uint64_t nowUs, bool force) {
     auto *acc = __atomic_load_n(&publishedAcc, __ATOMIC_ACQUIRE);
     if (!acc) return;
     const uint32_t usedMiB = __atomic_load_n(&native_adreno_pool_stats[3], __ATOMIC_RELAXED);
     const uint64_t pool = NativeAdrenoMemory::poolBytes();
     perfstats::Snapshot snap{};
-    if (!perfTracker.observe(busyPct, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
+    if (!perfTracker.observe(interval, busyValid, nowUs, usedMiB, pool, recoveries, snap, force))
         return;
     ifpc::BurstLeaseStats ifpcStats{};
     gaokun_ifpc_stats(&ifpcStats);
@@ -637,7 +638,7 @@ int startDesktop(Platform &p,Cp &cp,NativeAdrenoRingClock clock,int (*read)(void
        !acc->setProperty("model","Qualcomm Adreno 690") ||
        !acc->start(parent) || !acc->metaCast(base) || !acc->getRegistryEntryID())return -217;
     __atomic_store_n(&publishedAcc,acc,__ATOMIC_RELEASE);
-    publishPerfStats(0u,false,0u,0ULL,true);
+    publishPerfStats({},false,0u,0ULL,true);
     acc->registerService(kIOServiceAsynchronous);
     __atomic_store_n(&published,&s,__ATOMIC_RELEASE);
 #if GK3_MAIN
@@ -1235,8 +1236,10 @@ extern "C" unsigned gaokun_gpu_cost_sample(char (*rows)[96]) {
         live+=r[0]; if(r[1]>peak)peak=r[1];
         if(r[2]){failed+=r[2];code=r[3];size=r[4];}
     }
-    snprintf(rows[2],96,"BO live=%u peak=%u refused=%u failure=%x bytes=%u",
-        live,peak,failed,code,size);
+    snprintf(rows[2],96,"BO live=%u peak=%u refused=%u failure=%x bytes=%u impOff=%u/%u",
+        live,peak,failed,code,size,
+        __atomic_load_n(&gaokun_import_unlock_stats[0],__ATOMIC_RELAXED),
+        __atomic_load_n(&gaokun_import_unlock_stats[1],__ATOMIC_RELAXED));
     auto query=[](unsigned n){return __atomic_load_n(&gk_query[n],__ATOMIC_RELAXED);};
     snprintf(rows[3],96,"PROBE lockBusy=%u ready=%u inFlight=%u invalid=%u",
         query(0),query(1),query(2),query(3));

@@ -314,6 +314,17 @@ class TestGpuMenu(unittest.TestCase):
         kernel.read_bytes.return_value = scan + cpu
         package.validate_gpu_options(package.effective(M9 + " gpu-ttbr=1"), kernel)
 
+    def test_import_unlock_rollback_switch(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-import-unlock", self.arguments(daily))
+        self.assertNotIn("gk-import-unlock", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{daily} gk-import-unlock={value}")["gk-import-unlock"], value)
+            self.assertEqual(self.arguments(f"{UBWC} gk-import-unlock={value}")["gk-import-unlock"], value)
+        for bad in ("gk-import-unlock=2", "gk-import-unlock=yes", "gk-import-unlock=0 gk-import-unlock=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_par_perproc_rollback_switch(self):
         daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
         self.assertNotIn("gk-par-perproc", self.arguments(daily))
@@ -351,6 +362,33 @@ class TestGpuMenu(unittest.TestCase):
                     package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
             kernel.read_bytes.return_value = b"gk-disp-rep\0GaokunDisplayReport\0"
             package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
+
+    def test_nvme_apst_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertNotIn("gk-nvme-apst", self.arguments(daily))
+        self.assertNotIn("gk-nvme-apst", profile)
+        self.assertNotIn("gk-nvme-apst", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-nvme-apst={value}")["gk-nvme-apst"], value)
+            self.assertEqual(package.options(f"gk-nvme-apst={value}")["gk-nvme-apst"], value)
+        for bad in ("gk-nvme-apst=2", "gk-nvme-apst=yes", "gk-nvme-apst=", "gk-nvme-apst=0 gk-nvme-apst=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-nvme-apst keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # Both gk-nvme-apst=0 and gk-nvme-apst=1 require a capable kernel carrying both markers.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-nvme-apst\0", b"GaokunNvmeApst\0"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-nvme-apst={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-nvme-apst\0GaokunNvmeApst\0"
+            package.validate_gpu_options(package.effective(f"gk-nvme-apst={value}"), kernel)
 
 
 if __name__ == "__main__":

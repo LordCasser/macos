@@ -168,6 +168,7 @@ VIDEO_VT = "gk-vt"
 VIDEO_VP9 = "gk-vp9"
 USB_STORE = "gaokun-usb-store"
 NVME_SMART = "gaokun-nvme-smart"
+NVME_APST = "gk-nvme-apst"
 USB_SS_MASK = "gk-ssmask"
 GPU_TTBR = "gpu-ttbr"
 GPU_IFPC = "gk-ifpc"
@@ -177,11 +178,15 @@ HID_SENSORS = "gaokun-hid-sensors"
 TOUCH_IDLE = "gk-touch-idle"
 SLPI_OPT = "gk-slpi"
 DYNAMIC_ISLAND = "gk-di"
+CDSP_OPT = "gk-cdsp"
+CDSP_NOCOH = "gk-npu-nocoh"
+IMPORT_UNLOCK = "gk-import-unlock"
+PM_OFF = "gk-pm-off"
 TOUCH_FHOP = "gk-touch-fhop"
 TOUCH_IRQ = "gk-touch-irq"
 PAR_PERPROC = "gk-par-perproc"
 DISP_REP = "gk-disp-rep"
-EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, DYNAMIC_ISLAND, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP)
+EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, NVME_APST, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, DYNAMIC_ISLAND, PM_OFF, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP, IMPORT_UNLOCK, CDSP_OPT, CDSP_NOCOH)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -243,6 +248,9 @@ def options(raw):
                 or token in (DPU_PAIR + "=2", DPU_PAIR + "=3", DPU_PAIR + "=4", DPU_PAIR + "=5", DPU_PAIR + "=6", DPU_PAIR + "=7", DPU_PAIR + "=8", DPU_PAIR + "=9")
                 or token == DPU_HZ + "=120"
                 or (key == SMART_CHG and v.isascii() and v.isdigit() and not v.startswith("0") and 50 <= int(v) <= 100)
+                # XNU parses leading zeroes as octal. Pass only unambiguous masks.
+                or (key == PM_OFF and re.fullmatch(r"(?:0x[0-9a-fA-F]{1,8}|0|[1-9][0-9]?)", v)
+                    and int(v, 0) <= 0x3F)
                 or token == D30_MASKED_BSD
                 or token == PROFILE_KEY + "=1"
                 or token == PRESENT_KEEP + "=1"
@@ -666,12 +674,13 @@ def validate_video_options(selected, kernel):
 
 
 def validate_gpu_options(selected, kernel):
-    """Check opt-in scanout, page-table, IFPC and DCP/swap IOReport support in the selected payload."""
+    """Check opt-in scanout, page-table, IFPC, display IOReport and NVMe APST support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
     ttbr = selected.get(GPU_TTBR, "0")
     ifpc = selected.get(GPU_IFPC) == "1"
     disp_rep = DISP_REP in selected
-    if not scan and ttbr == "0" and not ifpc and not disp_rep:
+    nvme_apst = NVME_APST in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep and not nvme_apst:
         return
     image = kernel.read_bytes()
     if scan:
@@ -690,6 +699,9 @@ def validate_gpu_options(selected, kernel):
     if disp_rep:
         require(b"gk-disp-rep\0" in image and b"GaokunDisplayReport\0" in image,
                 "selected image lacks DCP/swap display IOReport support")
+    if nvme_apst:
+        require(b"gk-nvme-apst\0" in image and b"GaokunNvmeApst\0" in image,
+                "selected image lacks NVMe APST support")
 
 
 def validate_dynamic_island_options(selected, kernel):

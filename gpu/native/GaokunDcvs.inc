@@ -2,6 +2,7 @@
 // A690 single-writer GMU policy. Adapt the runtime HFI vote in
 // UniXNU-sheng 969ce47b GpuPowerProbe.cpp, not its A740 levels or OOB.
 #include "GaokunDcvs.h"
+#include "GaokunGpuPerfStats.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/cpu_data.h>
@@ -145,6 +146,19 @@ static bool send(Platform &p,unsigned level) {
     return true;
 }
 
+// Dispatch validated hardware counter interval to GaokunDesktop::publishPerfStats;
+// retains compatibility with DCVS-only unit test harnesses that stub the 5-arg form.
+template <typename Iv,typename Busy>
+static auto dispatchPerfStats(int,const Iv &iv,Busy,bool valid,uint32_t rec,uint64_t us)
+    -> decltype(gaokun::publishPerfStats(iv,valid,rec,us,false),void()) {
+    gaokun::publishPerfStats(iv,valid,rec,us,false);
+}
+template <typename Iv,typename Busy>
+static auto dispatchPerfStats(long,const Iv &,Busy busy,bool valid,uint32_t rec,uint64_t us)
+    -> decltype(gaokun::publishPerfStats(busy,valid,rec,us,false),void()) {
+    gaokun::publishPerfStats(busy,valid,rec,us,false);
+}
+
 static void run(void *cookie,wait_result_t) {
     auto &p=*static_cast<Platform *>(cookie);
     thread_set_thread_name(current_thread(),"gaokun-gpu-dcvs");
@@ -222,6 +236,10 @@ static void run(void *cookie,wait_result_t) {
             recovery={};
             put(st.recoveries,get(st.recoveries)+1);
         }
+        // Snapshot validated [ref, sample] counters before window.record() mutates cur/prev.
+        const perfstats::Interval perfIv=valid
+            ? perfstats::Interval{ref->us,sample.us,ref->c.xo,sample.c.xo,ref->c.busy,sample.c.busy}
+            : perfstats::Interval{};
         if(ok)window.record(sample,checkCp);
         else window.reset();
         const unsigned cur=get(st.current);
@@ -242,7 +260,7 @@ static void run(void *cookie,wait_result_t) {
         put(st.polls,get(st.polls)+1);
         put(st.demand,get(st.demand)+unsigned(demand));
         put(st.busy,valid ? busy : 101);
-        gaokun::publishPerfStats(busy,valid,get(st.recoveries),sample.us,false);
+        dispatchPerfStats(0,perfIv,busy,valid,get(st.recoveries),sample.us);
         put(st.cooling,policy.cooling);
         put(st.temperature,sensors ? unsigned(peak) : 0);
         if(mask==255 && peak>0 && unsigned(peak)>get(st.hottest))put(st.hottest,unsigned(peak));

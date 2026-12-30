@@ -44,8 +44,11 @@ def hosts(work):
     adsp.output_service(work)
     objs = [cc(path) for path in sources]
     smmu = [cc(MMU / ("ArmSmmu4K"+k+".c")) for k in ("", "Context", "Program")]
+    smmu_live = [*smmu, cc(MMU / "ArmSmmu4KLive.c")]
     smmu.append(cc(native/"IrisStreams.c", "-I", MMU))
-    for name, extra in (("adsp_board_host", []), ("adsp_routes_host", []), ("adsp_swr_host", []), ("adsp_dma_host", smmu), ("slpi_dma_host", smmu), ("gaokun_slpi_transport_host", [])):
+    for name, extra in (("adsp_board_host", []), ("adsp_routes_host", []), ("adsp_swr_host", []),
+                        ("adsp_dma_host", smmu), ("slpi_dma_host", smmu), ("gaokun_slpi_transport_host", []),
+                        ("cdsp_dma_host", smmu_live), ("gaokun_cdsp_transport_host", [])):
         sp.run(["xcrun", "clang++", "-std=c++17", *flags, "-I", native, "-I", MMU,
                 *includes, ROOT/"tests"/(name+".cpp"), *objs, *extra, "-o", work/name], check=True)
         sp.run([work/name], check=True)

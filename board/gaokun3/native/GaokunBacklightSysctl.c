@@ -289,4 +289,74 @@ static int gaokun_slpi_info_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_slpi_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, gaokun_slpi_info_sysctl, "A",
             "SC8280XP SLPI attach-only SMEM/GLINK/QRTR/FastRPC/ALS diagnostic status");
+
+extern int gaokun_cdsp_info_read(char *, size_t);
+extern int gaokun_cdsp_probe_now(unsigned);
+static int gaokun_cdsp_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[768];
+    int n = gaokun_cdsp_info_read(text, sizeof(text));
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_cdsp_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_cdsp_info_sysctl, "A",
+            "SC8280XP CDSP0 (nsp0) attach-only SMEM/GLINK/FastRPC/SMMU diagnostic status");
+
+static int gaokun_cdsp_probe_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = 0, changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (value < 1 || value > 4) return EINVAL;
+    int rc = gaokun_cdsp_probe_now((unsigned)value);
+    return rc == 0 ? 0 : (rc < 0 ? -rc : EIO);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_cdsp_probe_sysctl, "I",
+            "Root-only CDSP0 attach-only probe: 1 SMEM/SMP2P, 2 GLINK fastrpcglink-apps-dsp, 3 Root PD INIT_ATTACH+GET_DSP_INFO+RELEASE, 4 Reverse-VFS/SMMU readiness");
+
+extern uint32_t gaokun_pm_p0_mask(void);
+extern int gaokun_pm_p0_set_mask(uint32_t);
+extern uint32_t gaokun_pm_p0_usb_idle_ms(void);
+extern int gaokun_pm_p0_set_usb_idle_ms(uint32_t);
+extern int gaokun_pm_p0_info_read(char *, size_t);
+
+static int gaokun_pm_mask_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr && kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    int value = (int)gaokun_pm_p0_mask(), changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (value < 0 || value > 0x3F) return EINVAL;
+    return gaokun_pm_p0_set_mask((uint32_t)value);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_pm_mask, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_pm_mask_sysctl, "I",
+            "Power P0-A bitmask (0x01 usb-empty, 0x02 usb-idle, 0x04 usb-nou3, 0x08 wifi-fb, 0x10 epss-q, 0x20 nvme-idle; default 0x3f)");
+
+static int gaokun_pm_usb_ms_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr && kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    int value = (int)gaokun_pm_p0_usb_idle_ms(), changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (value < 2 || value > 50) return EINVAL;
+    return gaokun_pm_p0_set_usb_idle_ms((uint32_t)value);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_pm_usb_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_pm_usb_ms_sysctl, "I",
+            "Power P0-A2 active USB secondary watcher idle backoff cap in ms (2..50, default 16)");
+
+static int gaokun_pm_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[256];
+    int n = gaokun_pm_p0_info_read(text, sizeof(text));
+    return gaokun_snapshot_out(req, text, sizeof(text), n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_pm_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_pm_info_sysctl, "A",
+            "Power P0-A active policy bitmask, boot override, and effective wakeup/poll intervals");
 #endif // GK3_MAIN

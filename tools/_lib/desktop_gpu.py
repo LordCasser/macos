@@ -1145,6 +1145,7 @@ static bool appTask() {
 
         pub.write_text(pc)
         run("git", "apply", "--no-index", GPU / "ro-cache-skip.patch", cwd=ring)
+        run("git", "apply", "--no-index", GPU / "bo-import-unlock.patch", cwd=ring)
         sc = (ring / "NativeAdrenoSubmit.cpp").read_text()
         sc_sub_ts = "    job->submit_ns=submitNs;job->accounting=acct;job->accounting_gen=acctGen;"
         require(sc.count(sc_sub_ts) == 1, "Submit.cpp submit_ns anchor changed")

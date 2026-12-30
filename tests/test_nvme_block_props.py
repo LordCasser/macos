@@ -770,7 +770,7 @@ class TestNvmeBlockProps(unittest.TestCase):
                 p = stubs / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(body)
-            for name in ("GaokunNvmeSmart.h", "GaokunNvme.h", "GaokunNvmeBlock.h"):
+            for name in ("GaokunNvmeApst.h", "GaokunNvmeSmart.h", "GaokunNvme.h", "GaokunNvmeBlock.h"):
                 (stubs / name).write_text((ROOT / "board/gaokun3/native" / name).read_text())
             src = work / "test_nvme_props.cpp"
             src.write_text(HARNESS)
@@ -794,6 +794,21 @@ class TestNvmeBlockProps(unittest.TestCase):
         for bad in ("gaokun-nvme-smart=2", "gaokun-nvme-smart=-1", "gaokun-nvme-smart=yes"):
             with self.assertRaises(ValueError):
                 package.effective(bad)
+
+    def test_nvme_apst_boot_arg_whitelist_and_daily_zero_growth(self):
+        self.assertIn("gk-nvme-apst", package.EXPERIMENTS)
+        self.assertNotIn("gk-nvme-apst", package.effective(""))
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text()
+        self.assertNotIn("gk-nvme-apst", daily)
+        self.assertEqual(package.effective("gk-nvme-apst=0")["gk-nvme-apst"], "0")
+        self.assertEqual(package.effective("gk-nvme-apst=1")["gk-nvme-apst"], "1")
+        for bad in ("gk-nvme-apst=2", "gk-nvme-apst=-1", "gk-nvme-apst=yes"):
+            with self.assertRaises(ValueError):
+                package.effective(bad)
+        install_text = (ROOT / "tools/_lib/device_install.py").read_text()
+        self.assertIn("NVME_APST", install_text)
+        self.assertIn('b"gk-nvme-apst\\0"', install_text)
+        self.assertIn('b"GaokunNvmeApst\\0"', install_text)
 
 
 if __name__ == "__main__":

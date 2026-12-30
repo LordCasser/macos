@@ -18,6 +18,7 @@
 #endif
 #include "GaokunAdspDma.h"
 #include "GaokunSlpiDma.h"
+#include "GaokunCdspSmmu.h"
 #include "QcomIrisMmu.h"
 #include "IrisQueues.h"
 
@@ -588,6 +589,9 @@ bool cp::exercise(cp::Report &r,bool inspect,uint64_t *cpu,uint64_t pt,uint64_t 
     return ok;
 }
 #endif
+
+void cdspBarrier() { barrier(); }
+void cdspCleanToPoc(const volatile void *start, size_t length) { cleanToPoc(start, length); }
 } // namespace gaokun::video
 
 
@@ -861,3 +865,637 @@ bool releaseSlpiDma(SlpiMapResult &r) {
     return true;
 }
 } // namespace gaokun::slpi
+
+
+namespace gaokun::cdsp {
+namespace {
+
+struct CdspTablePages {
+    struct Page {
+        uint64_t physical;
+        volatile uint64_t *mapping;
+        IOBufferMemoryDescriptor *memory;
+    };
+    Page  *pages    = nullptr;
+    size_t count    = 0U;
+    size_t capacity = 0U;
+    uint64_t limit  = UINT64_C(1) << kSmmuOutputBits;
+    ArmSmmu4KTablePages provider{};
+
+    size_t lowerBound(uint64_t pa) const {
+        size_t lo = 0U, hi = count;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2U;
+            if (pages[mid].physical < pa) lo = mid + 1U;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    static int allocate(void *cookie, uint64_t *physical, volatile uint64_t **mapping) {
+        auto *self = static_cast<CdspTablePages *>(cookie);
+        if (self->count == self->capacity) {
+            const size_t next = self->capacity ? self->capacity * 2U : 64U;
+            Page *made = IONewData(Page, next);
+            if (!made) return 1;
+            if (self->count) memcpy(made, self->pages, sizeof(Page) * self->count);
+            if (self->pages) IODeleteData(self->pages, Page, self->capacity);
+            self->pages = made;
+            self->capacity = next;
+        }
+        const auto opts = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous);
+        IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, opts, 4096U, (self->limit - 1ULL) & ~UINT64_C(4095));
+        if (!page) return 1;
+        if (page->prepare() != kIOReturnSuccess) {
+            page->release();
+            return 1;
+        }
+        IOByteCount len = 0U;
+        const addr64_t pa = page->getPhysicalSegment(0U, &len, kIOMemoryMapperNone);
+        void *va = page->getBytesNoCopy();
+        if (!pa || (pa & 4095ULL) || pa >= self->limit || len < 4096U || !va ||
+            !pmap_valid_address(pa)) {
+            page->complete();
+            page->release();
+            return 1;
+        }
+        memset(va, 0, 4096U);
+        video::cdspCleanToPoc(va, 4096U);
+        const size_t pos = self->lowerBound(pa);
+        if (pos < self->count) {
+            memmove(self->pages + pos + 1U, self->pages + pos, sizeof(Page) * (self->count - pos));
+        }
+        self->pages[pos] = {pa, static_cast<volatile uint64_t *>(va), page};
+        ++self->count;
+        *physical = pa;
+        *mapping = static_cast<volatile uint64_t *>(va);
+        return 0;
+    }
+
+    static volatile uint64_t *find(void *cookie, uint64_t pa) {
+        auto *self = static_cast<CdspTablePages *>(cookie);
+        const size_t i = self->lowerBound(pa);
+        return (i < self->count && self->pages[i].physical == pa) ? self->pages[i].mapping : nullptr;
+    }
+
+    static int overlaps(void *cookie, uint64_t pa, uint64_t bytes) {
+        auto *self = static_cast<CdspTablePages *>(cookie);
+        if (!bytes || !self->count) return 0;
+        const size_t i = self->lowerBound(pa > 4095ULL ? pa - 4095ULL : 0ULL);
+        return (i < self->count && self->pages[i].physical < pa + bytes) ? 1 : 0;
+    }
+
+    void releaseAll() {
+        for (size_t i = 0U; i < count; ++i) {
+            if (pages[i].memory) {
+                pages[i].memory->complete();
+                pages[i].memory->release();
+            }
+        }
+        if (pages) IODeleteData(pages, Page, capacity);
+        pages = nullptr;
+        count = 0U;
+        capacity = 0U;
+    }
+};
+
+int cdspPublishTable(void *, volatile uint64_t *page, size_t bytes) {
+    video::cdspCleanToPoc(page, bytes);
+    return 0;
+}
+
+void *cdspMetaAlloc(void *, size_t bytes) { return IOMallocData(bytes); }
+void cdspMetaFree(void *, void *ptr, size_t bytes) { IOFreeData(ptr, bytes); }
+
+bool mapMmioWindow(uint64_t pa, uint32_t len, IOMemoryMap *&mapOut, volatile uint32_t *&ptrOut) {
+    mapOut = nullptr;
+    ptrOut = nullptr;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa, len);
+    IOMemoryMap *m = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (mem) mem->release();
+    if (!m || !m->getVirtualAddress() || m->getLength() != len ||
+        m->getPhysicalAddress() != pa ||
+        (m->getMapOptions() & kIOMapCacheMask) != kIOMapInhibitCache) {
+        OSSafeReleaseNULL(m);
+        return false;
+    }
+    mapOut = m;
+    ptrOut = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+    return true;
+}
+
+void closeMmioWindow(IOMemoryMap *&map, volatile uint32_t *&ptr) {
+    OSSafeReleaseNULL(map);
+    ptr = nullptr;
+}
+
+// Trivial POD bank slot (zero __mod_init_func / __cxa_atexit).
+struct CdspBankSlot {
+    bool     active    = false;
+    bool     retained  = false;
+    uint32_t cbReg     = 0U;
+    uint32_t bank      = kSmmuBanks;
+    uint32_t smrSlot   = kSmmuGroups;
+    uint32_t priorS2cr = 0U;
+    uint32_t ctxOff    = 0U;
+    uint32_t attrOff   = 0U;
+
+    IOMemoryMap       *grMap = nullptr;
+    volatile uint32_t *grPtr = nullptr;
+    IOMemoryMap       *cbMap = nullptr;
+    volatile uint32_t *cbPtr = nullptr;
+
+    CdspTablePages *tables = nullptr;
+    CdspSmmuDomain *domain = nullptr;
+    ArmSmmu4KIo     kit{};
+
+    static int sync(void *) {
+        video::cdspBarrier();
+        return 0;
+    }
+
+    static int read32(void *p, size_t off, uint32_t *val) {
+        auto &s = *static_cast<CdspBankSlot *>(p);
+        if ((off & 3U) || !val) return 1;
+        if (off < video::kAppsSmmuGrSize && s.grPtr) {
+            *val = s.grPtr[off / 4U];
+            video::cdspBarrier();
+            return 0;
+        }
+        if (off >= s.ctxOff && off < s.ctxOff + kSmmuPage && s.cbPtr) {
+            *val = s.cbPtr[(off - s.ctxOff) / 4U];
+            video::cdspBarrier();
+            return 0;
+        }
+        return 1;
+    }
+
+    static int write32(void *p, size_t off, uint32_t val) {
+        auto &s = *static_cast<CdspBankSlot *>(p);
+        if (off & 3U) return 1;
+        if (off >= s.ctxOff && off < s.ctxOff + kSmmuPage && s.cbPtr) {
+            s.cbPtr[(off - s.ctxOff) / 4U] = val;
+            video::cdspBarrier();
+            return 0;
+        }
+        if (off < video::kAppsSmmuGrSize && s.grPtr) {
+            const bool isAttr = (off == s.attrOff || off == s.attrOff + 0x800U);
+            const bool isSmr = allowsSmrWrite(s.smrSlot, s.priorS2cr, s.cbReg, s.bank, off, val);
+            if (!isAttr && !isSmr) return 1;
+            s.grPtr[off / 4U] = val;
+            video::cdspBarrier();
+            return 0;
+        }
+        return 1;
+    }
+
+    static volatile uint64_t *ttbrPtr(CdspBankSlot &s, size_t off) {
+        if (!s.cbPtr) return nullptr;
+        if (off != s.ctxOff + 0x20U && off != s.ctxOff + 0x28U) return nullptr;
+        return reinterpret_cast<volatile uint64_t *>(s.cbPtr + (off - s.ctxOff) / 4U);
+    }
+
+    static int read64(void *p, size_t off, uint64_t *val) {
+        auto &s = *static_cast<CdspBankSlot *>(p);
+        auto *reg = ttbrPtr(s, off);
+        if (!reg || !val) return 1;
+        *val = *reg;
+        video::cdspBarrier();
+        return 0;
+    }
+
+    static int write64(void *p, size_t off, uint64_t val) {
+        auto &s = *static_cast<CdspBankSlot *>(p);
+        auto *reg = ttbrPtr(s, off);
+        if (!reg && s.cbPtr && ownsCdspTlbival(s.bank, off, val)) {
+            reg = reinterpret_cast<volatile uint64_t *>(s.cbPtr + (off - s.ctxOff) / 4U);
+        }
+        if (!reg) return 1;
+        *reg = val;
+        video::cdspBarrier();
+        return 0;
+    }
+};
+
+CdspBankSlot gCdspBanks[kMaxCdspBanks]{};
+
+// Read-only hardware audit of apps_smmu@15000000 GR0/GR1 and candidate banks CB105..112.
+// Caller must hold MediaLease. Never maps CB104 (SLPI), CB103 (ADSP), CB101/102 (Iris),
+// or CB120..126 (firmware).
+CdspSmmuSelection auditHardwareForCbReg(uint32_t cbReg, uint32_t &savedS2crOut) {
+    savedS2crOut = 0U;
+    CdspSmmuSelection sel{};
+    sel.cbReg = cbReg;
+    if (!gaokun_cdsp_valid_cb_reg(cbReg)) {
+        sel.status = SmmuAuditStatus::ForbiddenCbReg;
+        return sel;
+    }
+
+    gaokun::ReadBus gr{};
+    if (!gr.map(video::kAppsSmmuBasePa, video::kAppsSmmuGrSize)) {
+        sel.status = SmmuAuditStatus::BusReadFault;
+        return sel;
+    }
+    const uint32_t cr0 = gr.read(0x000U);
+    const uint32_t id0 = gr.read(0x020U);
+    const uint32_t id1 = gr.read(0x024U);
+    const uint32_t id2 = gr.read(0x028U);
+    const uint32_t gfsr = gr.read(0x048U);
+    if (!smmuGlobalPolicy(cr0) || id0 != kSmmuExpectedId0 ||
+        id1 != kSmmuExpectedId1 || id2 != kSmmuExpectedId2 || gfsr != 0U) {
+        sel.status = SmmuAuditStatus::BusReadFault;
+        return sel;
+    }
+
+    auto *smr = IONewData(uint32_t, kSmmuGroups);
+    auto *s2cr = IONewData(uint32_t, kSmmuGroups);
+    auto *cbar = IONewData(uint32_t, kSmmuBanks);
+    auto *sctlr = IONewData(uint32_t, kSmmuBanks);
+    auto *fsr = IONewData(uint32_t, kSmmuBanks);
+    if (!smr || !s2cr || !cbar || !sctlr || !fsr) {
+        if (smr) IODeleteData(smr, uint32_t, kSmmuGroups);
+        if (s2cr) IODeleteData(s2cr, uint32_t, kSmmuGroups);
+        if (cbar) IODeleteData(cbar, uint32_t, kSmmuBanks);
+        if (sctlr) IODeleteData(sctlr, uint32_t, kSmmuBanks);
+        if (fsr) IODeleteData(fsr, uint32_t, kSmmuBanks);
+        sel.status = SmmuAuditStatus::BadArgs;
+        return sel;
+    }
+    memset(smr, 0, sizeof(uint32_t) * kSmmuGroups);
+    memset(s2cr, 0, sizeof(uint32_t) * kSmmuGroups);
+    memset(cbar, 0, sizeof(uint32_t) * kSmmuBanks);
+    memset(sctlr, 0, sizeof(uint32_t) * kSmmuBanks);
+    memset(fsr, 0, sizeof(uint32_t) * kSmmuBanks);
+
+    bool bankBusy[kSmmuBanks]{};
+    for (uint32_t i = 0U; i < kSmmuGroups; ++i) {
+        smr[i] = gr.read(0x800U + 4U * i);
+        s2cr[i] = gr.read(0xc00U + 4U * i);
+        if ((smr[i] & kSmrValidBit) && (((s2cr[i] >> 16) & 3U) == 0U)) {
+            const uint32_t idx = s2cr[i] & 0xffU;
+            if (idx < kSmmuBanks) bankBusy[idx] = true;
+        }
+    }
+    for (uint32_t b = 0U; b < kSmmuBanks; ++b) {
+        cbar[b] = gr.read(0x1000U + 4U * b);
+        if (((cbar[b] >> 16) & 3U) == 3U) {
+            const uint32_t nested = (cbar[b] >> 8) & 0xffU;
+            if (nested < kSmmuBanks) bankBusy[nested] = true;
+        }
+    }
+    for (uint32_t s = 0U; s < kMaxCdspBanks; ++s) {
+        if ((gCdspBanks[s].active || __atomic_load_n(&gCdspBanks[s].retained, __ATOMIC_ACQUIRE)) &&
+            gCdspBanks[s].bank < kSmmuBanks) {
+            bankBusy[gCdspBanks[s].bank] = true;
+        }
+    }
+
+    // Only map idle, non-busy candidate banks inside [CB105..112].
+    for (uint32_t b = kCdspBankFirst; b <= kCdspBankLast; ++b) {
+        if (bankBusy[b]) {
+            cbar[b] = 0U;
+            continue;
+        }
+        if (cbar[b] != kSmmuFaultAttr) continue;
+        if (gr.read(0x1800U + 4U * b) != 0U) {
+            cbar[b] = 0U; // exclude non-zero CBA2R bank
+            continue;
+        }
+        gaokun::ReadBus cb{};
+        if (!cb.map(video::kAppsSmmuBasePa + cdspContextOffset(b), kSmmuPage)) {
+            sctlr[b] = UINT32_MAX;
+            fsr[b] = UINT32_MAX;
+            continue;
+        }
+        sctlr[b] = cb.read(0x000U);
+        fsr[b] = cb.read(0x058U);
+    }
+
+    sel = auditCdspStream(kSmmuBanks, kSmmuGroups, smr, s2cr, cbar, sctlr, fsr, cbReg);
+    if (sel.status == SmmuAuditStatus::Ok) {
+        // Also ensure the selected SMRG slot has prior S2CR in {0, kFault}; scan if needed.
+        if (s2cr[sel.smrSlot] != 0U && s2cr[sel.smrSlot] != kSmmuFaultAttr) {
+            uint32_t cleanSlot = kSmmuGroups;
+            for (uint32_t i = kSmmuGroups; i > 0U; --i) {
+                const uint32_t idx = i - 1U;
+                if (smr[idx] != 0U) continue;
+                if (s2cr[idx] == 0U || s2cr[idx] == kSmmuFaultAttr) {
+                    cleanSlot = idx;
+                    break;
+                }
+            }
+            if (cleanSlot >= kSmmuGroups) {
+                sel.status = SmmuAuditStatus::NoFreeSmrSlot;
+            } else {
+                sel.smrSlot = cleanSlot;
+                savedS2crOut = s2cr[cleanSlot];
+            }
+        } else {
+            savedS2crOut = s2cr[sel.smrSlot];
+        }
+    }
+
+    IODeleteData(smr, uint32_t, kSmmuGroups);
+    IODeleteData(s2cr, uint32_t, kSmmuGroups);
+    IODeleteData(cbar, uint32_t, kSmmuBanks);
+    IODeleteData(sctlr, uint32_t, kSmmuBanks);
+    IODeleteData(fsr, uint32_t, kSmmuBanks);
+    return sel;
+}
+
+} // namespace
+
+int surveyCdspPool(uint32_t cbReg, CdspPoolSurvey &out) {
+    out = {};
+    MediaLease routes(mediaRoutes);
+    uint32_t saved = 0U;
+    const CdspSmmuSelection sel = auditHardwareForCbReg(cbReg, saved);
+    out.ok = (sel.status == SmmuAuditStatus::Ok);
+    out.freeSmrCount = sel.freeSmrCount;
+    out.freeBankCount = sel.freeBankCount;
+    out.firstFreeBank = sel.bank;
+    out.overlapSmr = sel.overlapSmr;
+    out.status = static_cast<uint32_t>(sel.status);
+    return out.ok ? 0 : -EBUSY;
+}
+
+int acquireComputeBank(uint32_t cbReg, CdspBankInfo &out, CdspBankReport &rep) {
+    out = {};
+    rep = {};
+    if (!gaokun_cdsp_valid_cb_reg(cbReg)) return -EINVAL;
+
+    MediaLease routes(mediaRoutes);
+
+    // Reject duplicate cb_reg (active or quarantined until reboot).
+    size_t slotIdx = kMaxCdspBanks;
+    for (size_t i = 0U; i < kMaxCdspBanks; ++i) {
+        const bool isRet = __atomic_load_n(&gCdspBanks[i].retained, __ATOMIC_ACQUIRE);
+        if ((gCdspBanks[i].active || isRet) &&
+            gCdspBanks[i].cbReg == cbReg) {
+            return -EBUSY;
+        }
+        if (!gCdspBanks[i].active && !isRet && slotIdx == kMaxCdspBanks) {
+            slotIdx = i;
+        }
+    }
+    if (slotIdx >= kMaxCdspBanks) return -ENOSPC;
+
+    uint32_t savedS2cr = 0U;
+    const CdspSmmuSelection sel = auditHardwareForCbReg(cbReg, savedS2cr);
+    if (sel.status != SmmuAuditStatus::Ok) {
+        rep.cbReg = cbReg;
+        rep.lastStatus = static_cast<uint32_t>(sel.status);
+        return -EBUSY;
+    }
+
+    auto *tables = static_cast<CdspTablePages *>(IOMallocData(sizeof(CdspTablePages)));
+    auto *domain = static_cast<CdspSmmuDomain *>(IOMallocData(sizeof(CdspSmmuDomain)));
+    if (!tables || !domain) {
+        if (tables) IOFreeData(tables, sizeof(CdspTablePages));
+        if (domain) IOFreeData(domain, sizeof(CdspSmmuDomain));
+        return -ENOMEM;
+    }
+    memset(tables, 0, sizeof(*tables));
+    memset(domain, 0, sizeof(*domain));
+    tables->limit = UINT64_C(1) << kSmmuOutputBits;
+    tables->provider = {tables, CdspTablePages::allocate, CdspTablePages::find, CdspTablePages::overlaps};
+
+    CdspBankSlot &s = gCdspBanks[slotIdx];
+    s = {};
+    s.cbReg = cbReg;
+    s.bank = sel.bank;
+    s.smrSlot = sel.smrSlot;
+    s.priorS2cr = savedS2cr;
+    s.ctxOff = cdspContextOffset(sel.bank);
+    s.attrOff = cdspAttrOffset(sel.bank);
+    s.tables = tables;
+    s.domain = domain;
+
+    if (!mapMmioWindow(video::kAppsSmmuBasePa, video::kAppsSmmuGrSize, s.grMap, s.grPtr) ||
+        !mapMmioWindow(video::kAppsSmmuBasePa + s.ctxOff, kSmmuPage, s.cbMap, s.cbPtr)) {
+        closeMmioWindow(s.cbMap, s.cbPtr);
+        closeMmioWindow(s.grMap, s.grPtr);
+        tables->releaseAll();
+        IOFreeData(tables, sizeof(CdspTablePages));
+        IOFreeData(domain, sizeof(CdspSmmuDomain));
+        s = {};
+        return -ENOMEM;
+    }
+
+    s.kit = {&s, kSmmuAperture, CdspBankSlot::read32, CdspBankSlot::read64,
+             CdspBankSlot::write32, CdspBankSlot::write64, CdspBankSlot::sync};
+
+    const CdspDomainMemory memOps{nullptr, cdspMetaAlloc, cdspMetaFree};
+    const ArmSmmu4KLiveVisibility vis{nullptr, cdspPublishTable};
+    int rc = domain->prepare(memOps, &tables->provider, vis, cbReg);
+    if (rc == 0) {
+        rc = domain->open(s.kit, sel.bank, sel.smrSlot, savedS2cr, rep);
+    }
+    if (rc != 0) {
+        if (rep.retained || domain->retained) {
+            __atomic_store_n(&s.retained, true, __ATOMIC_RELEASE);
+            if (s.grPtr && (s.grPtr[(0x800U + 4U * sel.smrSlot) / 4U] >> 31) != 0U) {
+                routes.claimPersistent(1U);
+            }
+        } else {
+            domain->freeHostMeta();
+            closeMmioWindow(s.cbMap, s.cbPtr);
+            closeMmioWindow(s.grMap, s.grPtr);
+            tables->releaseAll();
+            IOFreeData(tables, sizeof(CdspTablePages));
+            IOFreeData(domain, sizeof(CdspSmmuDomain));
+            s = {};
+        }
+        return rc;
+    }
+
+    s.active = true;
+    routes.claimPersistent(1U);
+
+    out.handle = static_cast<uint32_t>(slotIdx + 1U);
+    out.cbReg = cbReg;
+    out.bank = sel.bank;
+    out.slot = sel.smrSlot;
+    out.sid = gaokun_cdsp_cb_reg_sid(cbReg);
+    out.coherent = true;
+    return 0;
+}
+
+int mapComputeDescriptor(uint32_t handle, IOMemoryDescriptor *mem,
+                         uint64_t offset, uint64_t length,
+                         bool readOnly, bool forceNonCoherent,
+                         uint32_t align,
+                         uint32_t &iovaOut, uint64_t &dspAddrOut,
+                         uint32_t &mappedSizeOut, bool &coherentOut,
+                         bool executable) {
+    iovaOut = 0U;
+    dspAddrOut = 0ULL;
+    mappedSizeOut = 0U;
+    coherentOut = false;
+
+    if (handle == 0U || handle > kMaxCdspBanks || !mem) return -EINVAL;
+    CdspBankSlot &s = gCdspBanks[handle - 1U];
+    if (!s.active || __atomic_load_n(&s.retained, __ATOMIC_ACQUIRE) ||
+        !s.domain || s.domain->poisoned) return -EIO;
+    if (length == 0U || ((offset | length) & (GAOKUN_CDSP_PAGE_ALIGN - 1U)) != 0U ||
+        length > GAOKUN_CDSP_IOVA_SPAN) {
+        return -EINVAL;
+    }
+    const uint64_t totalLen = mem->getLength();
+    if (offset > totalLen || length > totalLen - offset) return -EINVAL;
+
+    // Inspect physical segments and verify uniform, valid ARM64 cache attributes
+    // on every 16 KiB host page so SMMU PTE attributes never alias CPU pmap.
+    size_t segCount = 0U;
+    uint32_t firstWimg = UINT32_MAX;
+    const uint64_t physLimit = UINT64_C(1) << kSmmuOutputBits;
+    for (uint64_t off = offset; off < offset + length;) {
+        IOByteCount segLen = 0U;
+        const addr64_t pa = mem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095ULL) || segLen == 0U) return -EFAULT;
+        const uint64_t rem = (offset + length) - off;
+        const uint64_t take = (segLen > rem) ? rem : segLen;
+        if ((take & 4095ULL) != 0U || pa >= physLimit || take > physLimit - pa) return -EFAULT;
+        for (uint64_t p = 0ULL; p < take; p += PAGE_SIZE) {
+            const uint64_t pagePa = (pa + p) & ~uint64_t(PAGE_MASK);
+            if (!pmap_valid_address(pagePa)) return -EFAULT;
+            const uint32_t wimg = pmap_cache_attributes(ppnum_t(pagePa >> PAGE_SHIFT)) & VM_WIMG_MASK;
+            if (wimg != VM_WIMG_COPYBACK && wimg != VM_WIMG_WCOMB) return -ENOTSUP;
+            if (firstWimg == UINT32_MAX) firstWimg = wimg;
+            else if (wimg != firstWimg) return -ENOTSUP;
+        }
+        off += take;
+        ++segCount;
+    }
+    if (segCount == 0U || firstWimg == UINT32_MAX) return -EINVAL;
+
+    // Match SMMU PTE cacheability to CPU pmap attributes (WB-WA for COPYBACK,
+    // NC for WCOMB). Only permit forceNonCoherent on WCOMB pages so we never
+    // create mismatched WB-vs-NC hardware aliases on ARM64.
+    const bool coherent = (firstWimg == VM_WIMG_COPYBACK) && !forceNonCoherent;
+    if (forceNonCoherent && firstWimg != VM_WIMG_WCOMB) return -EINVAL;
+
+    auto *segs = IONewData(CdspPhysSegment, segCount);
+    if (!segs) return -ENOMEM;
+    size_t idx = 0U;
+    for (uint64_t off = offset; off < offset + length && idx < segCount; ++idx) {
+        IOByteCount segLen = 0U;
+        const addr64_t pa = mem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        const uint64_t rem = (offset + length) - off;
+        const uint64_t take = (segLen > rem) ? rem : segLen;
+        segs[idx] = {pa, take};
+        off += take;
+    }
+
+    const int rc = s.domain->mapSegments(segs, idx, readOnly, coherent, align,
+                                         iovaOut, dspAddrOut, mappedSizeOut, executable);
+    IODeleteData(segs, CdspPhysSegment, segCount);
+    if (rc != 0) {
+        if (s.domain->poisoned || s.domain->retained) {
+            __atomic_store_n(&s.retained, true, __ATOMIC_RELEASE);
+        }
+        return rc;
+    }
+    coherentOut = coherent;
+    return 0;
+}
+
+int unmapComputeIova(uint32_t handle, uint32_t iova, uint32_t mappedSize) {
+    if (handle == 0U || handle > kMaxCdspBanks) return -EINVAL;
+    CdspBankSlot &s = gCdspBanks[handle - 1U];
+    if (!s.active || __atomic_load_n(&s.retained, __ATOMIC_ACQUIRE) || !s.domain) return -EIO;
+    const int rc = s.domain->unmapIova(iova, mappedSize);
+    if (rc != 0 && (s.domain->poisoned || s.domain->retained)) {
+        __atomic_store_n(&s.retained, true, __ATOMIC_RELEASE);
+    }
+    return rc;
+}
+
+void quarantineComputeBank(uint32_t handle, CdspBankReport &rep) {
+    if (handle == 0U || handle > kMaxCdspBanks) return;
+    CdspBankSlot &s = gCdspBanks[handle - 1U];
+    __atomic_store_n(&s.retained, true, __ATOMIC_RELEASE);
+    if (s.domain) s.domain->markQuarantined(rep);
+}
+
+uint32_t readComputeBankFsr(uint32_t handle) {
+    CdspBankFault f{};
+    return readComputeBankFault(handle, f) ? f.fsr : 0U;
+}
+
+bool readComputeBankFault(uint32_t handle, CdspBankFault &out) {
+    out = {};
+    if (handle == 0U || handle > kMaxCdspBanks) return false;
+    CdspBankSlot &s = gCdspBanks[handle - 1U];
+    if ((!s.active && !__atomic_load_n(&s.retained, __ATOMIC_ACQUIRE)) || !s.cbPtr) {
+        return false;
+    }
+    out.bank = s.bank;
+    out.fsr = s.cbPtr[0x58U / 4U];
+    const uint32_t farLo = s.cbPtr[0x60U / 4U];
+    const uint32_t farHi = s.cbPtr[0x64U / 4U];
+    out.far = uint64_t(farLo) | (uint64_t(farHi) << 32);
+    out.fsynr0 = s.cbPtr[0x68U / 4U];
+    out.gfsr = s.grPtr ? s.grPtr[0x48U / 4U] : 0U;
+    video::cdspBarrier();
+    return true;
+}
+
+bool snapshotAnyCdspFault(CdspBankFault &out) {
+    out = {};
+    MediaLease routes(mediaRoutes);
+    bool haveAny = false;
+    for (uint32_t h = 1U; h <= kMaxCdspBanks; ++h) {
+        CdspBankFault cur{};
+        if (!readComputeBankFault(h, cur)) continue;
+        if (!haveAny || (cur.fsr & kSmmuFaultBits) != 0U || cur.gfsr != 0U) {
+            out = cur;
+            haveAny = true;
+            if ((cur.fsr & kSmmuFaultBits) != 0U || cur.gfsr != 0U) break;
+        }
+    }
+    return haveAny;
+}
+
+bool releaseComputeBank(uint32_t handle, CdspBankReport &rep) {
+    if (handle == 0U || handle > kMaxCdspBanks) return false;
+    MediaLease routes(mediaRoutes);
+    CdspBankSlot &s = gCdspBanks[handle - 1U];
+    if (!s.active) return !s.retained;
+
+    bool ok = false;
+    if (!__atomic_load_n(&s.retained, __ATOMIC_ACQUIRE) && s.domain) {
+        ok = s.domain->close(rep);
+    } else {
+        rep.retained = true;
+        rep.restored = false;
+    }
+
+    if (!ok || rep.retained || (s.domain && s.domain->retained)) {
+        // Keep SMMU tables & bank slot quarantined until reboot.
+        // Only release persistent SMR count if hardware SMR Valid bit is 0.
+        if (s.grPtr && (s.grPtr[(0x800U + 4U * s.smrSlot) / 4U] >> 31) == 0U) {
+            routes.releasePersistent(1U);
+        }
+        s.active = false;
+        __atomic_store_n(&s.retained, true, __ATOMIC_RELEASE);
+        closeMmioWindow(s.cbMap, s.cbPtr);
+        closeMmioWindow(s.grMap, s.grPtr);
+        return false;
+    }
+
+    routes.releasePersistent(1U);
+    s.domain->freeHostMeta();
+    closeMmioWindow(s.cbMap, s.cbPtr);
+    closeMmioWindow(s.grMap, s.grPtr);
+    if (s.tables) {
+        s.tables->releaseAll();
+        IOFreeData(s.tables, sizeof(CdspTablePages));
+    }
+    IOFreeData(s.domain, sizeof(CdspSmmuDomain));
+    s = {};
+    return true;
+}
+
+} // namespace gaokun::cdsp

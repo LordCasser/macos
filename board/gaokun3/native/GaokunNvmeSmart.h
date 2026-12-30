@@ -35,8 +35,10 @@ constexpr uint32_t kSmartNsid            = 0xFFFFFFFFu;
 constexpr uint32_t kSmartCdw10           = ((kSmartBytes / 4u - 1u) << 16) | kLogIdSmart;
 constexpr uint32_t kSmartInFlightSleepMs = 1u;          // 1 ms idle sleep cadence while in-flight
 constexpr unsigned kSmartTimeoutMs       = 300u;        // 300 ms monotonic in-flight timeout
-constexpr uint64_t kSmartPollIntervalUs  = 10000000ULL; // 10 s paced poll
-constexpr uint64_t kSmartStaleUs         = 35000000ULL; // 35 s staleness expiry
+constexpr uint64_t kSmartPollIntervalUs     = 10000000ULL;  // 10 s active/legacy paced poll
+constexpr uint64_t kSmartStaleUs            = 35000000ULL;  // 35 s active/legacy staleness expiry
+constexpr uint64_t kSmartIdlePollIntervalUs = 60000000ULL;  // 60 s P0-A5 idle paced poll
+constexpr uint64_t kSmartIdleStaleUs        = 150000000ULL; // 150 s P0-A5 staleness expiry (2.5x)
 constexpr uint16_t kMinKelvin            = 223u;        // -50 C
 constexpr uint16_t kMaxKelvin            = 423u;        // +150 C
 constexpr unsigned kMaxConsecutiveErrors = 3u;
@@ -236,10 +238,11 @@ struct SmartCache {
         return false;
     }
 
-    bool readFresh(uint64_t nowUs, SmartSample &out) const {
+    bool readFresh(uint64_t nowUs, SmartSample &out, uint64_t maxAgeUs = kSmartStaleUs) const {
         if (!snapshot(out)) return false;
         if (out.updatedUs == 0ULL || nowUs < out.updatedUs) return false;
-        return (nowUs - out.updatedUs) <= kSmartStaleUs;
+        const uint64_t limit = maxAgeUs ? maxAgeUs : kSmartStaleUs;
+        return (nowUs - out.updatedUs) <= limit;
     }
 
     bool snapshotRaw(uint64_t &outUpdatedUs, uint8_t outRaw[kSmartBytes],
@@ -266,11 +269,13 @@ struct SmartCache {
     }
 
     bool readFreshRaw(uint64_t nowUs, uint8_t outRaw[kSmartBytes],
-                      uint8_t *outCritWarn = nullptr) const {
+                      uint8_t *outCritWarn = nullptr,
+                      uint64_t maxAgeUs = kSmartStaleUs) const {
         uint64_t ts = 0ULL;
         if (!snapshotRaw(ts, outRaw, outCritWarn)) return false;
         if (ts == 0ULL || nowUs < ts) return false;
-        return (nowUs - ts) <= kSmartStaleUs;
+        const uint64_t limit = maxAgeUs ? maxAgeUs : kSmartStaleUs;
+        return (nowUs - ts) <= limit;
     }
 };
 
@@ -423,6 +428,7 @@ struct PollState {
     unsigned     errStreak   = 0u;
     uint32_t     polls       = 0u;
     uint32_t     errors      = 0u;
+    uint64_t     lastPollUs  = 0ULL;
     uint64_t     nextPollUs  = 0ULL;
     SmartPending pending{};
 
@@ -430,25 +436,40 @@ struct PollState {
 
     bool inFlight() const { return active() && pending.active; }
 
-    bool due(uint64_t nowUs) const { return active() && !pending.active && nowUs >= nextPollUs; }
+    uint64_t effectiveNextPollUs(uint64_t pollIntervalUs = kSmartPollIntervalUs) const {
+        const uint64_t interval = pollIntervalUs ? pollIntervalUs : kSmartPollIntervalUs;
+        if (lastPollUs == 0ULL) return nextPollUs;
+        const uint64_t capped = lastPollUs <= UINT64_MAX - interval
+                                    ? lastPollUs + interval
+                                    : UINT64_MAX;
+        return capped < nextPollUs ? capped : nextPollUs;
+    }
 
-    uint32_t sleepMs(uint64_t nowUs) const {
+    bool due(uint64_t nowUs, uint64_t pollIntervalUs = kSmartPollIntervalUs) const {
+        return active() && !pending.active && nowUs >= effectiveNextPollUs(pollIntervalUs);
+    }
+
+    uint32_t sleepMs(uint64_t nowUs, uint64_t pollIntervalUs = kSmartPollIntervalUs) const {
         if (!active()) return 0u;
         if (pending.active) return kSmartInFlightSleepMs;
-        if (nowUs >= nextPollUs) return 1u;
-        const uint64_t remUs = nextPollUs - nowUs;
+        const uint64_t interval = pollIntervalUs ? pollIntervalUs : kSmartPollIntervalUs;
+        const uint64_t targetUs = effectiveNextPollUs(interval);
+        if (nowUs >= targetUs) return 1u;
+        const uint64_t remUs = targetUs - nowUs;
         const uint64_t ms = (remUs + 999ULL) / 1000ULL;
-        const uint64_t maxMs = kSmartPollIntervalUs / 1000ULL;
+        const uint64_t maxMs = interval / 1000ULL;
         return ms > maxMs ? static_cast<uint32_t>(maxMs) : static_cast<uint32_t>(ms);
     }
 
     // Returns true iff this terminal outcome newly latched faulted or unsupported.
-    bool noteResult(ReadStatus st, uint64_t nowUs) {
+    bool noteResult(ReadStatus st, uint64_t nowUs, uint64_t pollIntervalUs = kSmartPollIntervalUs) {
         if (st == ReadStatus::Pending) return false;
         pending = {};
         ++polls;
-        const uint64_t nextUs = nowUs <= UINT64_MAX - kSmartPollIntervalUs
-                                    ? nowUs + kSmartPollIntervalUs
+        lastPollUs = nowUs ? nowUs : 1ULL;
+        const uint64_t interval = pollIntervalUs ? pollIntervalUs : kSmartPollIntervalUs;
+        const uint64_t nextUs = nowUs <= UINT64_MAX - interval
+                                    ? nowUs + interval
                                     : UINT64_MAX;
         if (st == ReadStatus::Ok) {
             errStreak = 0u;

@@ -2,7 +2,14 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "GaokunNvmeApst.h"
 #include "GaokunNvmeSmart.h"
+#if defined(KERNEL)
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
+#endif
 #if GK3_SHARED_APFS
 #include "GaokunImages.h"
 #endif
@@ -58,7 +65,35 @@ struct Report {
     char model[41];
     char serial[21];
     char firmware[9];
+    bool apstDisable;
+    GaokunNvmeApst::State apst;
 };
+
+inline bool apstEnabledByBootArg() {
+#if defined(KERNEL)
+    uint32_t enabled = 1u;
+    (void)PE_parse_boot_argn("gk-nvme-apst", &enabled, sizeof(enabled));
+    return enabled != 0u;
+#else
+    return true;
+#endif
+}
+
+inline void publishApstTelemetry(const GaokunNvmeApst::State &st) {
+#if defined(KERNEL)
+    char summary[160] = {};
+    (void)GaokunNvmeApst::formatSummary(st, summary, sizeof(summary));
+    IOLog("GK3NVME-APST %s\n", summary);
+    if (auto *plat = IOService::getPlatform()) {
+        if (auto *s = OSString::withCString(summary)) {
+            plat->setProperty("GaokunNvmeApst", s);
+            s->release();
+        }
+    }
+#else
+    (void)st;
+#endif
+}
 
 inline void trimIdentifyAscii(const uint8_t *src, unsigned len, char *dst) {
     for (unsigned j = 0; j < len; ++j) {
@@ -468,6 +503,48 @@ const char *createIoQueues(Bus &bus, Report &r, uint32_t *pages) {
     if (!err) {
         r.ioSeq=0;
         r.adminSeq=r.logQueues ? 8u : 6u;
+        // Pure-software NVMe Admin FID 0x0C (APST): default-ON when Identify
+        // Controller advertises APSTA=1 and safe NOPS states; emergency kill-switch
+        // via gk-nvme-apst=0 (0 B daily boot-args). A clean controller CQE error
+        // is strictly non-fatal so root APFS boot never regresses.
+        const bool bootAllowed = !r.apstDisable && apstEnabledByBootArg();
+        if (!bootAllowed) {
+            r.apst.status = GaokunNvmeApst::Status::DisabledByBootArg;
+            publishApstTelemetry(r.apst);
+        } else if (r.apst.plan.eligible) {
+            if (!pages || !r.dma[2] || (r.dma[2] & 4095U)) {
+                r.apst.status = GaokunNvmeApst::Status::InvalidBuffer;
+                publishApstTelemetry(r.apst);
+            } else {
+                auto *apstBuf = pages + 2048;
+                (void)GaokunNvmeApst::serializeTable(r.apst.plan, apstBuf,
+                                                     GaokunNvmeApst::kTableDmaBytes);
+                bus.sync(apstBuf, GaokunNvmeApst::kTableDmaBytes);
+                const char *apstErr = q.submit(false, r.adminSeq,
+                                               GaokunNvmeApst::kAdminOpSetFeatures,
+                                               r.dma[2],
+                                               GaokunNvmeApst::kFidAutoPst,
+                                               GaokunNvmeApst::kApsteEnable);
+                r.apst.cqeStatus = r.completion;
+                if (!apstErr) {
+                    ++r.adminSeq;
+                    r.apst.status = GaokunNvmeApst::Status::Enabled;
+                    publishApstTelemetry(r.apst);
+                } else if (!strcmp(apstErr, "queue-error")) {
+                    // CQE arrived and Admin CQ doorbell already advanced; non-fatal.
+                    ++r.adminSeq;
+                    r.apst.status = GaokunNvmeApst::Status::CommandError;
+                    publishApstTelemetry(r.apst);
+                } else {
+                    // Admin queue desync/timeout cannot safely continue.
+                    r.apst.status = GaokunNvmeApst::Status::TransportError;
+                    publishApstTelemetry(r.apst);
+                    return apstErr;
+                }
+            }
+        } else if (r.apst.status != GaokunNvmeApst::Status::NotChecked) {
+            publishApstTelemetry(r.apst);
+        }
     }
     return err;
 }
@@ -487,6 +564,7 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
         __atomic_store_n(&idPages->ready, 0u, __ATOMIC_RELEASE);
         idPages->nsid = 0u;
     }
+    r.apst = {};
     auto waitStatus = [&](uint32_t mask, uint32_t value, unsigned timeout) {
         for (unsigned ms = 0; ms < timeout; ++ms) {
             r.finalStatus=bus.read(0x1c);
@@ -562,6 +640,14 @@ const char *identify(Bus &bus, Report &r, uint32_t *pages, const char *(*prepare
                 trimIdentifyAscii(bytes + 24, 40, r.model);
                 trimIdentifyAscii(bytes + 64, 8, r.firmware);
                 r.namespaces = data[129];
+                r.apst.plan = GaokunNvmeApst::buildPlan(bytes, GaokunNvmeApst::kIdentifyBytes, r.id);
+                if (!r.apst.plan.apstaSupported) {
+                    r.apst.status = GaokunNvmeApst::Status::Unsupported;
+                } else if (!r.apst.plan.eligible) {
+                    r.apst.status = GaokunNvmeApst::Status::NoEligibleState;
+                } else {
+                    r.apst.status = GaokunNvmeApst::Status::Planned;
+                }
                 if (idPages) memcpy(idPages->controller, bytes, GaokunNvmeSmart::kIdentifyBytes);
             } else if (n == 1) {
                 r.nsid = data[0];

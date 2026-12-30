@@ -217,6 +217,8 @@ def modules(tree, out, cc):
         slpi_driver_obj = out / "GaokunSlpi.o"
         cc(tree, SOURCE / "GaokunSlpi.cpp", slpi_driver_obj, [*includes, *adsp_incs])
         extra.append(slpi_driver_obj)
+        import cdsp as cdsp_build
+        extra.extend(cdsp_build.objects(tree, out, cc, includes, adsp_incs, SOURCE))
         extra.append(compile_obj(audio_service,True))
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
         hid_sensors = compile_obj(SOURCE / "GaokunHidSensors.cpp", True)
@@ -450,6 +452,8 @@ def build(kind="stable", *, iris_vt=False, iris_arp_check=False, iris_avc=False,
                 require(any(line.endswith(" " + hook) for line in syms.splitlines()),
                         "missing AKS board hook " + hook)
         if kind == "stable":
+            import cdsp as cdsp_build
+            cdsp_build.verify_symbols(syms)
             for prefix in ("_Iris", "_ArmSmmu4K"):
                 for op in ("CheckFaultedStreams", "AttachStreams", "ObserveStreams", "FaultStreams"):
                     require(prefix+op in syms, f"missing separate SMMU implementation {prefix}{op}")

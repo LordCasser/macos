@@ -1056,7 +1056,56 @@ static void test_a690_mismatched_offset_copybuf_a2d() {
     std::printf("PASS test_a690_mismatched_offset_copybuf_a2d (A2D interleaved CopyBuf + opt-out)\n");
 }
 
+static void test_wave4_packets() {
+    constexpr uint64_t gen = 94, va = 0x20000000;
+    const auto bo = make_res(1, NM_RES_BUFFER, va, 4096, gen);
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib = 65536;
+    cfg.max_bo_refs_per_ib = 64;
+    cfg.max_relocs_per_ib = 256;
+    cfg.max_segments = 16;
+    cfg.chip_id = 0x06090000;
+    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    NmCommandRecord cmd{};
+    cmd.resource_count = 1;
+    cmd.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+    NmPm4SegmentedResult out{};
+    auto emit = [&]() {
+        auto bytes = build_batch(gen, {cmd}, {bo}, {});
+        return nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), gen, &cfg, &out);
+    };
+    cmd.opcode = NM_CMD_BLIT_FILL_BUFFER;
+    cmd.inline_args[0] = va;
+    cmd.inline_args[1] = 256;
+    cmd.inline_args[2] = 0xbabababa;
+    assert(emit() == NM_EMIT_OK);
+    assert(count_pkt7_op(out.words, out.word_count, 0x2c) == 1);
+    nm_pm4_a740_result_free(&out);
+    cmd.inline_args[0] += 4;
+    assert(emit() == NM_EMIT_OK);
+    assert(!count_pkt7_op(out.words, out.word_count, 0x2c));
+    nm_pm4_a740_result_free(&out);
+    cmd.opcode = NM_CMD_WRITE_TIMESTAMP;
+    cmd.inline_args[1] = cmd.inline_args[2] = 0;
+    assert(emit() == NM_EMIT_ERR_INVALID_ALIGNMENT);
+    nm_pm4_a740_result_free(&out);
+    cmd.inline_args[0] = va + 8;
+    assert(emit() == NM_EMIT_OK);
+    assert(count_pkt7_op(out.words, out.word_count, 0x3e) == 1);
+    bool found = false;
+    for (size_t i = 2; i + 3 < out.word_count; ++i) {
+        auto op = [&](size_t j) { return (out.words[j] >> 16) & 127; };
+        if (op(i) == 0x3e && (out.words[i+1] & 0x3ffff) == 0x980 &&
+            out.words[i+2] == va + 8 && out.words[i+3] == 0)
+            found = op(i-2) == 0x26 && op(i-1) == 0x13;
+    }
+    assert(found);
+    nm_pm4_a740_result_free(&out);
+    std::puts("PASS A690 ordered timestamps + aligned fills");
+}
+
 int main() {
+    test_wave4_packets();
     test_fc_cap_512_boundary();
     test_clear_depth_direction_guard();
     test_gmem_full_batch_lrz();
