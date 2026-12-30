@@ -36,7 +36,7 @@ XNU_PATCHLIST_CANDIDATES = (
 )
 
 
-def _make_synthetic_arm64e(size: int = 0x420000, *, subtype: int = 2, patched: bool = False) -> bytearray:
+def _make_synthetic_arm64e(size: int = 0x5A0000, *, subtype: int = 2, patched: bool = False) -> bytearray:
     buf = bytearray(size)
     # 64-bit little-endian Mach-O header (MH_EXECUTE, arm64e, 0 load commands)
     struct.pack_into("<6I", buf, 0, di.MH_MAGIC_64, di.CPU_TYPE_ARM64, 0x80000000 | subtype, 2, 0, 0)
@@ -134,7 +134,7 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 self.assertEqual(len(patched), len(arm64e))
                 di.verify_patched_instructions(patched)
 
-                # Only bytes within the exact 64 patch sites changed.
+                # Only bytes within the exact 74 patch sites changed.
                 changed_offsets = [i for i, (a, b) in enumerate(zip(arm64e, patched)) if a != b]
                 expected_ranges = {off + k for s in di.PATCH_SITES for off in (s.offset,) for k in range(4)}
                 self.assertTrue(set(changed_offsets) <= expected_ranges)
@@ -144,9 +144,9 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "already patched"):
                     di.patch_arm64e_binary(patched)
 
-    def test_v4_patch_table_invariants(self):
-        self.assertEqual(di.PATCH_VERSION, 4)
-        self.assertEqual(len(di.PATCH_SITES), 64)
+    def test_v5_patch_table_invariants(self):
+        self.assertEqual(di.PATCH_VERSION, 5)
+        self.assertEqual(len(di.PATCH_SITES), 74)
         offsets = [s.offset for s in di.PATCH_SITES]
         self.assertEqual(len(offsets), len(set(offsets)))
         self.assertEqual(offsets, sorted(offsets))
@@ -154,34 +154,77 @@ class TestDynamicIslandPatcher(unittest.TestCase):
             self.assertEqual(s.offset % 4, 0)
             self.assertNotEqual(s.original, s.patched)
 
-        # Superseded v1/v2/v3 sites (0x1FAB5C restored to stock cornerRadius=0.0,
-        # 0x41FAB0 kept stock b, 0x200ACC kept stock fcsel, 0x3234AC untouched) must be absent.
+        # Superseded v1/v2/v3/v4 sites (0x1FAB54 restored to stock movi.2d v2, #0,
+        # 0x1FAB5C kept stock str d8, 0x41FAB0 kept stock b, 0x200ACC kept stock fcsel,
+        # 0x3234AC untouched) must be absent.
         by_offset = {s.offset: s for s in di.PATCH_SITES}
-        for obsolete_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668, 0x1FAB5C, 0x200ACC, 0x3234AC, 0x41FAB0):
+        for obsolete_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668, 0x1FAB54, 0x1FAB5C, 0x200ACC, 0x3234AC, 0x41FAB0):
             self.assertNotIn(obsolete_off, by_offset)
 
-        # All 10 v4 groups (A=1, B=6, C1=13, C2=2, C3=1, D=10, E=7, F=14, G=6, H=4) must be present.
+        # All 13 v5 groups must be present with exact site counts (sum == 74).
         group_counts: dict[str, int] = {}
         for s in di.PATCH_SITES:
             grp = s.description.split(":", 1)[0]
             group_counts[grp] = group_counts.get(grp, 0) + 1
         self.assertEqual(
             group_counts,
-            {"A": 1, "B": 6, "C1": 13, "C2": 2, "C3": 1, "D": 10, "E": 7, "F": 14, "G": 6, "H": 4},
+            {
+                "A": 1, "B": 9, "C1": 13, "C2": 2, "C3": 1, "D": 10,
+                "E": 7, "F": 17, "G": 6, "H": 4, "I": 1, "J": 1, "K": 2,
+            },
         )
-        # Spot-check v4 key updates: Group G GainMap/EDR elimination, Group B non-zero
-        # contentContainerSize=(4,4), Group H non-singular scale floor >= 0.125.
+        # Spot-check v5 key updates:
+        # - Group I (.direct settling plan) & Group J (InertPrimaryPill route)
+        self.assertEqual(by_offset[0x09FBCC].patched, 0xD503201F)  # nop (.direct fast path)
+        self.assertEqual(by_offset[0x1FBB84].patched, 0xD503201F)  # nop (skip 57.8x33 rect)
+        # - Group F (13-slot width > 16.0 opacity gate)
+        self.assertEqual(by_offset[0x1B8BEC].patched, 0xF9003677)  # str x23, [x19, #0x68]
+        self.assertEqual(by_offset[0x1B8BF0].patched, 0xF9002E79)  # str x25, [x19, #0x58]
+        self.assertEqual(by_offset[0x1B8BF4].patched, 0x1400000E)  # b 0x1001b8c2c
+        self.assertEqual(by_offset[0x1B8BF8].patched, 0x391246FA)  # strb w26, [x23, #0x491]
+        self.assertEqual(by_offset[0x1B8BFC].patched, 0xFD400780)  # ldr d0, [x28, #0x8]
+        self.assertEqual(by_offset[0x1B8C00].patched, 0x1E661001)  # fmov d1, #16.0
+        self.assertEqual(by_offset[0x1B8C04].patched, 0x1E612000)  # fcmp d0, d1
+        self.assertEqual(by_offset[0x1B8D14].patched, 0x17FFFFB9)  # b 0x1001b8bf8
+        # - Group B (8x8 R=4.0 inert capsule centered at midX-4, topY; contentContainerSize=(8,8))
+        self.assertEqual(by_offset[0x1FAB08].patched, 0x1E621008)  # fmov d8, #4.0
+        self.assertEqual(by_offset[0x1FAB18].patched, 0x1E621004)  # fmov d4, #4.0
+        self.assertEqual(by_offset[0x1FAB1C].patched, 0x4EE4D400)  # fsub.2d v0, v0, v4
+        self.assertEqual(by_offset[0x1FAB20].patched, 0x14000009)  # b 0x1001fab44
+        self.assertEqual(by_offset[0x1FAB4C].patched, 0x6F01F403)  # fmov.2d v3, #8.0
+        self.assertEqual(by_offset[0x1FAB50].patched, 0xAD000263)  # stp q3, q0, [x19]
+        self.assertEqual(by_offset[0x1FAB60].patched, 0xD503201F)  # nop (keep q3=(8,8))
+        self.assertEqual(by_offset[0x1FAB64].patched, 0xAD020A63)  # stp q3, q2, [x19, #0x40]
+        # - Group K (critically damped disappearToInertSpring dampingRatio=1.0)
+        self.assertEqual(by_offset[0x591C94].patched, 0x6F00E403)  # movi.2d v3, #0
+        self.assertEqual(by_offset[0x591C98].patched, 0x1E6E1003)  # fmov d3, #1.0
+        # - Preserved Group G (GainMap/EDR) & Group H (non-singular scale floor >= 0.125)
         self.assertEqual(by_offset[0x005E78].patched, 0x14000012)  # b 0x100005ec0
         self.assertEqual(by_offset[0x005F34].patched, 0x14000012)  # b 0x100005f7c
         self.assertEqual(by_offset[0x1B8F10].patched, 0xD503201F)  # nop (skip gainMapView updater)
-        self.assertEqual(by_offset[0x1FAB60].patched, 0x6F00F603)  # fmov.2d v3, #4.0
-        self.assertEqual(by_offset[0x1FAB64].patched, 0xAD020A63)  # stp q3, q2, [x19, #0x40]
         self.assertEqual(by_offset[0x200ABC].patched, 0x1E681002)  # fmov d2, #0.125
         self.assertEqual(by_offset[0x200AC0].patched, 0x1E626908)  # fmaxnm d8, d8, d2
         self.assertEqual(by_offset[0x202FB8].patched, 0x52800000)  # mov w0, #0 (supportsGainMap=false)
         self.assertEqual(by_offset[0x202FBC].patched, 0xD65F03C0)  # ret
         self.assertEqual(by_offset[0x26B39C].patched, 0x1E6E1000)  # fmov d0, #1.0 (max headroom)
-        self.assertEqual(di.MIN_ARM64E_OFFSET, 0x41FAB0)
+        self.assertEqual(di.MIN_ARM64E_OFFSET, 0x591C9C)
+
+    def test_stock_26c62_menubaragent_roundtrip_if_present(self):
+        sys_exe = Path(di.SYSTEM_APP_PATH) / di.EXECUTABLE_REL
+        if not sys_exe.is_file():
+            self.skipTest("local MenuBarAgent.app not present")
+        arm64e, kind = di.extract_arm64e_slice(sys_exe.read_bytes())
+        if len(arm64e) != 8095072:
+            self.skipTest("host MenuBarAgent arm64e slice is not macOS 27.3 26C62")
+        self.assertIn(kind, ("fat32", "fat64", "thin"))
+        patched = di.patch_arm64e_binary(arm64e)
+        self.assertEqual(len(patched), len(arm64e))
+        di.verify_patched_instructions(patched)
+        changed = [i for i, (a, b) in enumerate(zip(arm64e, patched)) if a != b]
+        expected_ranges = {s.offset + k for s in di.PATCH_SITES for k in range(4)}
+        self.assertTrue(set(changed) <= expected_ranges)
+        with self.assertRaisesRegex(ValueError, "already patched"):
+            di.patch_arm64e_binary(patched)
 
     def test_rejects_arm64e_x1_only_or_opcode_mismatch(self):
         x1_only = bytes(_make_synthetic_arm64e(subtype=12))
@@ -195,15 +238,16 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(bad))
 
-        # Partially patched input (e.g. v3 binary with 0x1FAB64=0xAD020A62) must fail as opcode mismatch.
+        # Partially patched input (e.g. v4 binary with 0x1FAB50=0x6F00E402, 0x1FAB60=0x6F00F603) must fail as opcode mismatch.
         partial = _make_synthetic_arm64e(subtype=2)
         struct.pack_into("<I", partial, 0x1B7BFC, 0x14000072)
-        struct.pack_into("<I", partial, 0x1FAB64, 0xAD020A62)
+        struct.pack_into("<I", partial, 0x1FAB50, 0x6F00E402)
+        struct.pack_into("<I", partial, 0x1FAB60, 0x6F00F603)
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(partial))
 
         with self.assertRaisesRegex(ValueError, "too small"):
-            di.patch_arm64e_binary(bytes(_make_synthetic_arm64e(size=0x1C0000)))
+            di.patch_arm64e_binary(bytes(_make_synthetic_arm64e(size=0x420000)))
 
     def test_parse_codesign_superblob(self):
         macho = _make_synthetic_arm64e(size=0x20000)
@@ -254,7 +298,7 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         self.assertTrue(info["has_der_entitlements"])
         self.assertEqual(info["flags"], di.CS_ADHOC)
 
-    def test_build_bundle_manifest_v4(self):
+    def test_build_bundle_manifest_v5(self):
         arm64e = bytes(_make_synthetic_arm64e(subtype=2))
         cd_payload = bytearray(64)
         struct.pack_into(">II", cd_payload, 0, di.CSMAGIC_CODEDIRECTORY, len(cd_payload))
@@ -338,14 +382,14 @@ class TestDynamicIslandPatcher(unittest.TestCase):
             ):
                 manifest = di.build_bundle(src_app, out_dir)
 
-            self.assertEqual(manifest["patch_version"], 4)
+            self.assertEqual(manifest["patch_version"], 5)
             self.assertEqual(manifest["cdhash"], expected_cdhash)
-            self.assertEqual(len(manifest["patch_sites"]), 64)
+            self.assertEqual(len(manifest["patch_sites"]), 74)
             manifest_offs = [int(s["offset"], 16) for s in manifest["patch_sites"]]
             self.assertEqual(manifest_offs, sorted(manifest_offs))
             saved = json.loads((out_dir / di.MANIFEST_NAME).read_text())
-            self.assertEqual(saved["patch_version"], 4)
-            self.assertEqual(len(saved["patch_sites"]), 64)
+            self.assertEqual(saved["patch_version"], 5)
+            self.assertEqual(len(saved["patch_sites"]), 74)
 
 
 class TestDynamicIslandTrustCache(unittest.TestCase):

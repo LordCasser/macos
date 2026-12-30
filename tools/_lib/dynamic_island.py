@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """On-demand Dynamic Island builder and TrustCache v2 helpers for Gaokun3 (26C62).
 
-Patches the 64 verified arm64e instructions (zero code caves) in Apple's
-macOS 27.3 (26C62) MenuBarAgent binary for v4 on-demand Dynamic Island:
+Patches the 74 verified arm64e instructions (zero code caves) in Apple's
+macOS 27.3 (26C62) MenuBarAgent binary for v5 on-demand Dynamic Island:
   - Omits the idle black sensor shield (Group A)
-  - Collapses the inert primary pill in-place at top-center (midX, topY) with
-    stock cornerRadius (0.0) so disappearToInertSpring scales size and corner
-    radius together cleanly (avoiding continuous-corner vesica-piscis pinching),
-    while keeping non-zero contentContainerSize=(4,4) (Group B)
+  - Collapses the inert primary pill in-place to a non-singular 8x8 capsule
+    (R=4.0) centered at (midX-4, topY) with contentContainerSize=(8,8),
+    avoiding both R=0 sharp-box artifacts, 2R>h vesica-piscis pinching, and
+    0/W singular affine transforms (Group B)
   - Collapses the inert exclusion frame to (midX, y, 0, h), skips
     formUnion(inertFrame) when active, and keeps CenterHUD exclusion phase in
     .zones(1) across transient alerts and expanded Live Activities so live
@@ -16,14 +16,22 @@ macOS 27.3 (26C62) MenuBarAgent binary for v4 on-demand Dynamic Island:
     and push aside cleanly instead of overlapping, and emits canonical
     Optional<ExclusionArea>.none (0xff) when idle (Group D)
   - Hides mitosisContainer when !isMitosisEnabled (Group E) and animates
-    softwareView opacity to 0.0 during ToInert using containerSpring (Group F)
-    so no opaque shrinking black block remains on dismissal
+    softwareView opacity to (containerGeometry.size.width > 16.0) ? 1.0 : 0.0
+    during ToInert using containerSpring (Group F) so the 8x8 inert target
+    fades cleanly to 0.0 while every active pill (>= 34 pt) stays 1.0
   - Forces software background mode (supportsGainMap=false), skips gainMapView
     creation/updates, no-ops SkyLight GainMap window overrides, and clamps
     _kCAFilterInputMaxHeadroom to 1.0 (Group G) — eliminating both the unfaded
     CAGainMapLayer and EDR headroom 1.0<->1.2 screen flicker
   - Clamps transition scale factors to >= 0.125 (NaN-safe) so ToInert/FromInert
     never produce singular 0x0 affine transforms (Group H)
+  - Forces CenterHUDSettlingPlan onto Apple's own sensorCovering==nil .direct
+    fast path (Group I) and routes SteadyStateToInert / TakeoverToInert through
+    InertPrimaryPill instead of 57.8x33 sensorCoveringRect (Group J),
+    eliminating the ~152 ms opaque overshoot-avoidance Keyframe 0 box
+  - Critically damps Settings.disappearToInertSpring (dampingRatio 0.75 -> 1.0,
+    preserving response=0.3843 s) so ToInert converges monotonically with
+    0.000% undershoot and zero CGAffineTransformInvert singular matrices (Group K)
 
 Never embeds or tracks any Apple binary or resource.
 """
@@ -77,7 +85,7 @@ TRUSTCACHE_V2_VERSION = 2
 TRUSTCACHE_V2_HEADER_BYTES = 24
 TRUSTCACHE_V2_ENTRY_BYTES = 24
 TRUSTCACHE_V2_ENTRY_TAIL = bytes((CS_HASHTYPE_SHA256, 0, 0, 0))
-PATCH_VERSION = 4
+PATCH_VERSION = 5
 
 
 @dataclass(frozen=True)
@@ -89,7 +97,7 @@ class PatchSite:
 
 
 # Verified against live 26C62 MenuBarAgent arm64e slice (8,095,072 bytes;
-# file_offset == vmaddr - 0x100000000; 64 sites strictly sorted by offset,
+# file_offset == vmaddr - 0x100000000; 74 sites strictly sorted by offset,
 # zero code caves):
 # - Group G (0x005E78, 0x005F34, 0x1B8F10, 0x202FB8..0x202FBC, 0x26B39C; 6 sites):
 #   GainMap & EDR Headroom Elimination. Forces LayoutContext.supportsGainMap = false
@@ -100,6 +108,10 @@ class PatchSite:
 #   and SLSTransactionSetWindowSupportsNonCompositingGainMapMode (0x005F34 ->
 #   0x100005f7c) via PAC-valid retab epilogues; clamps _kCAFilterInputMaxHeadroom
 #   from 1.12 to 1.0 (0x26B39C).
+# - Group I (0x09FBCC; 1 site): CenterHUDSettlingPlan builder (0x10009fae0).
+#   NOPs b.ne so CenterHUDSettlingPlan takes Apple's own sensorCovering==nil
+#   .direct fast path (0x10009fbd0 -> 0x1000a0650), eliminating the .phased
+#   overshoot-avoidance Keyframe 0 (~57.8x33 pt @ y=8 pt for ~152 ms).
 # - Group E (0x1A89E4..0x1A8AB8, 7 sites): CenterHUDMultiZoneMitosisBackgroundViewsComponent
 #   (0x1001a8800). Reuses dead QA debugBackgroundVisualization branch
 #   (0x1A89E8..0x1A89F8) inside existing swift_beginAccess to set
@@ -108,11 +120,12 @@ class PatchSite:
 #   (0x1001b7af4..0x1001b7ddc). Jumps directly to epilogue 0x1001b7dc4 after
 #   initializing empty OrderedDictionary at [x22], omitting the idle black
 #   sensor shield entry with zero ARC or stack leaks.
-# - Group F (0x1B8BF8..0x1B8D14, 14 sites): CenterHUDStandardZoneBackgroundViewComponent
-#   (0x1001b88e0). Reuses dead QA debugBackgroundVisualization branch
-#   (0x1B8BFC..0x1B8C28) inside existing swift_beginAccess to animate
-#   softwareView.standard.opacity (+0x498..+0x4e0, 73 B Animated<Double>) to
-#   (containerGeometry.size.width > 0.0) ? 1.0 : 0.0 (NaN-safe via fcsel gt)
+# - Group F (0x1B8BEC..0x1B8D14, 17 sites): CenterHUDStandardZoneBackgroundViewComponent
+#   (0x1001b88e0). Shifts str x23/x25 up 1 slot over dead cmp w9, #1 and
+#   reuses 13 dead QA debugBackgroundVisualization slots (0x1B8BF8..0x1B8C28)
+#   inside existing swift_beginAccess to animate softwareView.standard.opacity
+#   (+0x498..+0x4e0, 73 B Animated<Double>) to (containerGeometry.size.width > 16.0)
+#   ? 1.0 : 0.0 (NaN-safe via fcsel gt; inert=8.0 <= 16.0, active >= 34.0 > 16.0)
 #   using [x28+0x10..+0x50] containerSpring via memcpy stub 0x1005bfcd0.
 # - Group C3 (0x1DA484, 1 site): CenterHUDExclusionAreaDeterminationComponent.update
 #   (0x1001da484). NOPs tbz w28, #0x0 so phase stays .zones(1) across
@@ -121,13 +134,16 @@ class PatchSite:
 # - Group C2 (0x1DB8F8..0x1DB8FC, 2 sites): CenterHUDExclusionAreaDeterminationComponent
 #   (0x1001db7bc). Stores primaryRect directly as currentFrame and skips
 #   MacSystemUI.Rect.formUnion(inertFrame) when a primary pill is active.
-# - Group B (0x1FAB0C..0x1FAB64, 6 sites; 0x1FAB5C kept stock 0xFD001A68):
-#   CenterHUDInertPrimaryPill (0x1001fa940). Computes top-center (midX, topY)
-#   via anchor (0.5, 0.0), writes containerSize=(0,0), containerPosition=(midX, topY),
-#   containerAnchorPoint=(0,0), leaves stock containerCornerRadius (0.0) so
-#   disappearToInertSpring scales radius & size proportionally without vesica-piscis
-#   continuous-corner self-intersection, and writes non-zero
-#   contentContainerSize=(4,4) + contentContainerPosition=(0,0).
+# - Group B (0x1FAB08..0x1FAB64, 9 sites; 0x1FAB54/0x1FAB58/0x1FAB5C kept stock):
+#   CenterHUDInertPrimaryPill (0x1001fa940). Sets containerCornerRadius=4.0
+#   (exact 8x8 capsule: never R=0 sharp box, never 2R>h vesica-piscis),
+#   shifts top-center to (midX - 4.0, topY) for exact symmetry with stock
+#   containerAnchorPoint=(0,0), stores non-singular containerSize=(8.0, 8.0)
+#   and contentContainerSize=(8.0, 8.0) with contentContainerPosition=(0,0)
+#   (scale=1.0 at idle, det >= 0.00235 on ToInert).
+# - Group J (0x1FBB84; 1 site): SteadyStateToInert & TakeoverToInert target
+#   selector (0x1001fbb38). NOPs b.eq so enum cases {0,1,3} route through
+#   InertPrimaryPill (0x1001fa940), never 0x1001fbc78 (57.8x33 sensorCoveringRect).
 # - Group H (0x200ABC..0x200AC8, 4 sites; 0x200ACC kept stock 0x1E68CC00):
 #   Transition scale clamp helper (0x100200a5c; 3 callers). Floors transition
 #   scale to >= 0.125 (NaN-safe via fmaxnm) so ToInert/FromInert never emit
@@ -143,6 +159,10 @@ class PatchSite:
 #   emits .fixed(currentFrame) (tag=0, v2=v3=0) when active so
 #   canCompactLeadingSpacing and CompactForSingleItemAfterExclusionAreaPass
 #   push menu bar items cleanly without overlap.
+# - Group K (0x591C94..0x591C98; 2 sites): Settings.init (0x100591c94).
+#   Critically damps Settings.disappearToInertSpring ([Settings+0x210]) from
+#   dampingRatio=0.75 to 1.0 (keeping response=0.3843 s intact), eliminating
+#   underdamped spring zero-crossings (0.000% undershoot).
 PATCH_SITES: tuple[PatchSite, ...] = (
     # Group G — No-op SkyLight GainMap window overrides (PAC-valid retab epilogues)
     PatchSite(
@@ -156,6 +176,13 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         original=0xF0003A68,  # adrp x8, 0x100754000
         patched=0x14000012,   # b 0x100005f7c (epilogue)
         description="G: no-op SLSTransactionSetWindowSupportsNonCompositingGainMapMode via retab epilogue",
+    ),
+    # Group I — Force CenterHUDSettlingPlan onto Apple's sensorCovering==nil .direct fast path
+    PatchSite(
+        offset=0x09FBCC,
+        original=0x540000A1,  # b.ne 0x10009fbe0
+        patched=0xD503201F,   # nop
+        description="I: force CenterHUDSettlingPlan onto .direct fast path (eliminates .phased Keyframe 0)",
     ),
     # Group E — Hide mitosisContainer when !isMitosisEnabled (CenterHUDMultiZoneMitosisBackgroundViewsComponent)
     PatchSite(
@@ -207,30 +234,48 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0x14000072,   # b 0x1001b7dc4 (epilogue)
         description="A: omit idle black sensor shield entry from OrderedDictionary",
     ),
-    # Group F — Fade softwareView opacity on ToInert using containerSpring (CenterHUDStandardZoneBackgroundViewComponent)
+    # Group F — Fade softwareView opacity on ToInert using containerSpring (width > 16.0 gate)
+    PatchSite(
+        offset=0x1B8BEC,
+        original=0x7100053F,  # cmp w9, #0x1
+        patched=0xF9003677,   # str x23, [x19, #0x68]
+        description="F: shift str x23 up 1 slot over dead cmp w9, #1",
+    ),
+    PatchSite(
+        offset=0x1B8BF0,
+        original=0xF9003677,  # str x23, [x19, #0x68]
+        patched=0xF9002E79,   # str x25, [x19, #0x58]
+        description="F: shift str x25 up 1 slot",
+    ),
+    PatchSite(
+        offset=0x1B8BF4,
+        original=0xF9002E79,  # str x25, [x19, #0x58]
+        patched=0x1400000E,   # b 0x1001b8c2c
+        description="F: bypass dead QA debugBackgroundVisualization branch freeing 13 slots",
+    ),
     PatchSite(
         offset=0x1B8BF8,
         original=0x540001A1,  # b.ne 0x1001b8c2c
-        patched=0x1400000D,   # b 0x1001b8c2c
-        description="F: bypass dead QA debugBackgroundVisualization branch",
+        patched=0x391246FA,   # strb w26, [x23, #0x491]
+        description="F: replay displaced cornerCurve store",
     ),
     PatchSite(
         offset=0x1B8BFC,
         original=0xF940AB16,  # ldr x22, [x24, #0x150]
-        patched=0x391246FA,   # strb w26, [x23, #0x491]
-        description="F: replay displaced softwareView.isHidden store",
-    ),
-    PatchSite(
-        offset=0x1B8C00,
-        original=0x8B160280,  # add x0, x20, x22
         patched=0xFD400780,   # ldr d0, [x28, #0x8]
         description="F: load containerGeometry.size.width into d0",
     ),
     PatchSite(
+        offset=0x1B8C00,
+        original=0x8B160280,  # add x0, x20, x22
+        patched=0x1E661001,   # fmov d1, #16.0
+        description="F: load active width threshold 16.0 (inert=8.0 <= 16.0, active >= 34.0 > 16.0)",
+    ),
+    PatchSite(
         offset=0x1B8C04,
         original=0x910AE261,  # add x1, x19, #0x2b8
-        patched=0x1E602008,   # fcmp d0, #0.0
-        description="F: compare containerGeometry.size.width against 0.0",
+        patched=0x1E612000,   # fcmp d0, d1
+        description="F: compare containerGeometry.size.width against 16.0 (NaN-safe via fcsel gt)",
     ),
     PatchSite(
         offset=0x1B8C08,
@@ -248,7 +293,7 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         offset=0x1B8C10,
         original=0x94101D14,  # bl 0x1005c0060
         patched=0x1E62CC20,   # fcsel d0, d1, d2, gt
-        description="F: select opacity = (width > 0.0) ? 1.0 : 0.0 (NaN-safe)",
+        description="F: select opacity = (width > 16.0) ? 1.0 : 0.0 (NaN-safe)",
     ),
     PatchSite(
         offset=0x1B8C14,
@@ -289,8 +334,8 @@ PATCH_SITES: tuple[PatchSite, ...] = (
     PatchSite(
         offset=0x1B8D14,
         original=0x391246FA,  # strb w26, [x23, #0x491]
-        patched=0x17FFFFBA,   # b 0x1001b8bfc
-        description="F: branch into reused QA block inside swift_beginAccess to animate softwareView opacity",
+        patched=0x17FFFFB9,   # b 0x1001b8bf8
+        description="F: branch into 13-slot reused QA block inside swift_beginAccess to animate softwareView opacity",
     ),
     # Group G — Skip gainMapView updater (self.gainMapView stays nil, zero CAGainMapLayer)
     PatchSite(
@@ -319,7 +364,13 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0x14000005,   # b 0x1001db910
         description="C2: bypass formUnion(inertFrame) and jump to adjunct check",
     ),
-    # Group B — Full inert primary pill vanish with stock cornerRadius and non-zero contentContainerSize
+    # Group B — Non-singular 8x8 R=4.0 inert capsule centered at (midX - 4.0, topY)
+    PatchSite(
+        offset=0x1FAB08,
+        original=0x1E604D88,  # fmul d8, d12, d0
+        patched=0x1E621008,   # fmov d8, #4.0
+        description="B: set inert containerCornerRadius = 4.0 (exact 8x8 capsule, never R=0 or 2R>h)",
+    ),
     PatchSite(
         offset=0x1FAB0C,
         original=0x6F00E400,  # movi.2d v0, #0
@@ -327,34 +378,53 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         description="B: anchor inert pill position at top-center (0.5, 0.0)",
     ),
     PatchSite(
+        offset=0x1FAB18,
+        original=0x3D8007E0,  # str q0, [sp, #0x10]
+        patched=0x1E621004,   # fmov d4, #4.0
+        description="B: load (4.0, 0.0) half-width offset into v4",
+    ),
+    PatchSite(
+        offset=0x1FAB1C,
+        original=0x6F00E400,  # movi.2d v0, #0
+        patched=0x4EE4D400,   # fsub.2d v0, v0, v4
+        description="B: shift top-center to (midX - 4.0, topY) matching stock anchorPoint=(0,0)",
+    ),
+    PatchSite(
+        offset=0x1FAB20,
+        original=0x3DC00BE1,  # ldr q1, [sp, #0x20]
+        patched=0x14000009,   # b 0x1001fab44
+        description="B: skip unused contentContainerRect leaf calls preserving q0",
+    ),
+    PatchSite(
         offset=0x1FAB4C,
         original=0xAD4093E2,  # ldp q2, q4, [sp, #0x10]
-        patched=0x3DC007E4,   # ldr q4, [sp, #0x10]
-        description="B: load top-center (midX, topY) into q4",
+        patched=0x6F01F403,   # fmov.2d v3, #8.0
+        description="B: set non-singular containerSize = (8.0, 8.0)",
     ),
     PatchSite(
         offset=0x1FAB50,
         original=0xAD000A64,  # stp q4, q2, [x19]
-        patched=0x6F00E402,   # movi.2d v2, #0
-        description="B: zero q2 = (0.0, 0.0) for inert pill size and anchor",
-    ),
-    PatchSite(
-        offset=0x1FAB54,
-        original=0x6F00E402,  # movi.2d v2, #0
-        patched=0xAD001262,   # stp q2, q4, [x19]
-        description="B: store containerSize=(0,0) and containerPosition=(midX, topY)",
+        patched=0xAD000263,   # stp q3, q0, [x19]
+        description="B: store containerSize=(8,8) and containerPosition=(midX-4, topY)",
     ),
     PatchSite(
         offset=0x1FAB60,
         original=0x3DC003E3,  # ldr q3, [sp]
-        patched=0x6F00F603,   # fmov.2d v3, #4.0
-        description="B: set non-zero contentContainerSize=(4,4) protecting 0x1001c1784",
+        patched=0xD503201F,   # nop
+        description="B: keep q3=(8,8) for contentContainerSize (scale=1.0 at idle, det>=0.00235 on ToInert)",
     ),
     PatchSite(
         offset=0x1FAB64,
         original=0xAD020263,  # stp q3, q0, [x19, #0x40]
         patched=0xAD020A63,   # stp q3, q2, [x19, #0x40]
-        description="B: store contentContainerSize=(4,4) and contentContainerPosition=(0,0)",
+        description="B: store contentContainerSize=(8,8) and contentContainerPosition=(0,0)",
+    ),
+    # Group J — Route SteadyStateToInert & TakeoverToInert through InertPrimaryPill
+    PatchSite(
+        offset=0x1FBB84,
+        original=0x540000E0,  # b.eq 0x1001fbba0
+        patched=0xD503201F,   # nop
+        description="J: route SteadyStateToInert & TakeoverToInert through InertPrimaryPill instead of 57.8x33 sensorCoveringRect",
     ),
     # Group H — Non-singular transition scale clamp >= 0.125 (0x100200a5c; 0x200ACC stock fcsel kept)
     PatchSite(
@@ -541,6 +611,19 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0x6F00E403,   # movi.2d v3, #0
         description="D: zero unused q3 payload before unchanged b 0x10041fac8 at 0x41FAB0",
     ),
+    # Group K — Critically damp disappearToInertSpring (dampingRatio 0.75 -> 1.0, response=0.3843 s intact)
+    PatchSite(
+        offset=0x591C94,
+        original=0xB000024A,  # adrp x10, ...
+        patched=0x6F00E403,   # movi.2d v3, #0
+        description="K: zero v3 before setting critically damped spring dampingRatio (x10 dead, overwritten at 0x591CA0)",
+    ),
+    PatchSite(
+        offset=0x591C98,
+        original=0x3DC10543,  # ldr q3, [x10, #0x410]
+        patched=0x1E6E1003,   # fmov d3, #1.0
+        description="K: critically damp Settings.disappearToInertSpring dampingRatio=1.0 (0.000% undershoot)",
+    ),
 )
 
 MIN_ARM64E_OFFSET = max(site.offset for site in PATCH_SITES) + 4
@@ -598,7 +681,7 @@ def extract_arm64e_slice(data: bytes) -> tuple[bytes, str]:
 
 
 def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
-    """Validate all 64 original 26C62 instructions and return patched arm64e bytes."""
+    """Validate all 74 original 26C62 instructions and return patched arm64e bytes."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError(
@@ -628,7 +711,7 @@ def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
 
 
 def verify_patched_instructions(arm64e_bytes: bytes) -> None:
-    """Confirm all 64 patched instructions are present at their exact offsets."""
+    """Confirm all 74 patched instructions are present at their exact offsets."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError("patched arm64e slice truncated")
@@ -810,6 +893,29 @@ def _extract_entitlements(bundle_or_bin: Path) -> dict:
     return ent
 
 
+def _copy_app_bundle(src_app: Path, dst_app: Path) -> None:
+    """Copy an .app bundle without copying SIP/BSD file flags (e.g. SF_RESTRICTED)."""
+    for root, dirs, files in os.walk(src_app):
+        rel = Path(root).relative_to(src_app)
+        dst_root = dst_app / rel
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            sp_d = Path(root) / d
+            dp_d = dst_root / d
+            if sp_d.is_symlink():
+                os.symlink(os.readlink(sp_d), dp_d)
+            else:
+                dp_d.mkdir(exist_ok=True)
+        for f in files:
+            sp_f = Path(root) / f
+            dp_f = dst_root / f
+            if sp_f.is_symlink():
+                os.symlink(os.readlink(sp_f), dp_f)
+            else:
+                shutil.copyfile(sp_f, dp_f)
+                os.chmod(dp_f, stat.S_IMODE(sp_f.stat().st_mode))
+
+
 def _normalize_bundle_permissions(app_dir: Path, exe_path: Path) -> None:
     """Ensure deterministic non-group/world-writable permissions matching kernel checks."""
     exe_resolved = exe_path.resolve()
@@ -870,7 +976,7 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
         stage = Path(tmp) / "out"
         stage.mkdir(mode=0o755)
         dst_app = stage / "MenuBarAgent.app"
-        shutil.copytree(src, dst_app, symlinks=True)
+        _copy_app_bundle(src, dst_app)
         dst_exe = dst_app / EXECUTABLE_REL
         dst_exe.write_bytes(patched_arm64e)
         _normalize_bundle_permissions(dst_app, dst_exe)
