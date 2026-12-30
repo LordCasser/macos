@@ -269,20 +269,21 @@ class TestGpuMenu(unittest.TestCase):
         kernel = mock.Mock()
         package.validate_dynamic_island_options(package.effective(UBWC), kernel)
         kernel.read_bytes.assert_not_called()
-        # Reject kernels missing the overlay or the v2 scoped launch-constraint exception (incl. xpcproxy).
+        # Reject kernels missing the overlay or rollback-aware diagnostic telemetry.
         for incomplete in (
             b"gk-di\0",
             b"gk-di\0GK3DI on=1 stage=%d rc=%d\ngaokun_dynamic_island\0",
-            b"gk-di\0GK3DI on=1 stage=%d rc=%d\nGK3DI on=%d stage=%d rc=%d lc=%d\0gaokun_dynamic_island\0",
-            b"gk-di\0GK3DI on=1 stage=%d rc=%d\nGK3DI on=%d stage=%d rc=%d lc=%d\0gaokun_dynamic_island\0com.apple.MenuBarAgent\0",
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\ngaokun_dynamic_island\0",
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\nGK3DI on=%d stage=%d rc=%d rb=%s urc=%d\0gaokun_dynamic_island\0",
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\nGK3DI on=%d stage=%d rc=%d rb=%s urc=%d\0gaokun_dynamic_island\0unmount_failed\0",
         ):
             kernel.read_bytes.return_value = incomplete
             with self.subTest(incomplete=incomplete), self.assertRaises(ValueError):
                 package.validate_dynamic_island_options(package.effective(UBWC + " gk-di=1"), kernel)
         kernel.read_bytes.return_value = (
-            b"gk-di\0GK3DI on=1 stage=%d rc=%d\n"
-            b"GK3DI on=%d stage=%d rc=%d lc=%d\0"
-            b"gaokun_dynamic_island\0com.apple.MenuBarAgent\0com.apple.xpc.proxy\0"
+            b"gk-di\0GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\n"
+            b"GK3DI on=%d stage=%d rc=%d rb=%s urc=%d\0"
+            b"gaokun_dynamic_island\0unmount_failed\0stock_verify_failed\0"
         )
         package.validate_dynamic_island_options(package.effective(UBWC + " gk-di=1"), kernel)
 

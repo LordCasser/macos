@@ -733,11 +733,11 @@ def validate_dynamic_island_options(selected, kernel):
     image = kernel.read_bytes()
     require(
         b"gk-di\0" in image
-        and b"GK3DI on=1 stage=%d rc=%d\n" in image
-        and b"GK3DI on=%d stage=%d rc=%d lc=%d\0" in image
+        and b"GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\n" in image
+        and b"GK3DI on=%d stage=%d rc=%d rb=%s urc=%d\0" in image
         and b"gaokun_dynamic_island\0" in image
-        and b"com.apple.MenuBarAgent\0" in image
-        and b"com.apple.xpc.proxy\0" in image,
+        and b"unmount_failed\0" in image
+        and b"stock_verify_failed\0" in image,
         "selected image lacks on-demand Dynamic Island overlay support",
     )
 

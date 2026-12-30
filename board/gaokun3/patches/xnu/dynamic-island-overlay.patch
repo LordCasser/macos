@@ -1,45 +1,67 @@
-On-demand Dynamic Island read-only bindfs overlay (gk-di=1).
+On-demand Dynamic Island read-only bindfs overlay (gk-di=1, experimental).
 
 When explicitly enabled with boot-arg gk-di=1 on macOS 27.3, validates an
 owner-built patched MenuBarAgent.app bundle on the mounted Data volume under
 /System/Volumes/Data/private/var/gaokun3/dynamic-island/MenuBarAgent.app
 (root:wheel, non-group/world-writable, symlink-free) and mounts it read-only
 without MNT_UNION over /System/Library/CoreServices/MenuBarAgent.app before
-launchd starts. Never touches the sealed root volume and never fails boot:
-disabled boots (default) do zero VFS work, and missing/invalid bundles fall
-back cleanly to stock MenuBarAgent.app with diagnostic state in
-kern.gaokun_dynamic_island.
+launchd starts. Never touches the sealed root volume, never alters native
+MACF launch-constraint enforcement, and never fails boot: disabled boots (default) do zero VFS work, and missing or
+invalid bundles fall back cleanly to stock MenuBarAgent.app.
 
-Because Data-backed bindfs is not the sealed APFS root volume, AMFI's
-LaunchTypeSystemServicePolicy (launch type 1) rejects com.apple.MenuBarAgent
-with c[8]p[1]m[1]e[6] (on-system-volume) even after TrustCache platform
-validation succeeds. Add a strictly scoped, fail-closed exception in
-mac_proc_check_launch_constraints() that matches ONLY when gk-di=1 stage==4,
-the caller is either PID 1 launchd (IMGPF_SPAWN) or a launchd-spawned Apple
-platform /usr/libexec/xpcproxy trampoline (IMGPF_EXEC, com.apple.xpc.proxy)
-with CS_LAUNCH_TYPE_SYSTEM_SERVICE, the target vnode lives on the exact
-read-only bindfs mount with the exact captured executable fileid, AND AMFI
-TrustCache has already validated CS_VALID|CS_SIGNED, platform_binary,
-CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
+If post-bind verification fails, attempts to unmount the bindfs overlay
+(MNT_NOFOLLOW, escalating once to MNT_NOFOLLOW|MNT_FORCE on EBUSY) and then
+verifies that /System/Library/CoreServices/MenuBarAgent.app and its executable
+are once again served from the original non-bindfs system mount. Reports
+explicit rollback state in kern.gaokun_dynamic_island and the boot log so
+clean stock recovery ("rb=stock urc=0") is strictly distinguished from unmount
+failure ("rb=unmount_failed urc=<err>") and post-unmount stock verification
+failure ("rb=stock_verify_failed urc=<err>").
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9739,6 +9739,202 @@
+@@ -9739,6 +9739,288 @@
  	printf("owner Data: GPU addon memory release %d\n", native_gpu_addon_released);
  }
  
 +/*
-+ * gk-di=1: opt-in read-only bindfs overlay of a locally patched, TrustCache-authorized
-+ * MenuBarAgent.app from the Data volume over /System/Library/CoreServices/MenuBarAgent.app.
-+ * Runs in PID 1 before launchd so sealed APFS stays untouched. Disabled by default (zero
-+ * VFS calls). Never fatal: missing or untrusted source paths fall back to stock MenuBarAgent.
++ * gk-di=1: experimental opt-in read-only bindfs overlay of a locally patched,
++ * TrustCache-authorized MenuBarAgent.app from the Data volume over
++ * /System/Library/CoreServices/MenuBarAgent.app. Runs in PID 1 before launchd
++ * so sealed APFS stays untouched and native MACF launch-constraint policies
++ * retain full final authority. Disabled by default (zero VFS calls). Never
++ * fatal: missing/invalid source bundles fall back to stock MenuBarAgent, and
++ * post-bind verification failures explicitly report whether rollback to stock
++ * succeeded or failed.
 + */
++enum gaokun_di_rollback_state {
++	GAOKUN_DI_RB_NONE = 0,
++	GAOKUN_DI_RB_STOCK = 1,
++	GAOKUN_DI_RB_UNMOUNT_FAILED = 2,
++	GAOKUN_DI_RB_STOCK_VERIFY_FAILED = 3,
++};
 +volatile int gaokun_di_enabled = 0;
 +volatile int gaokun_di_stage = 0;
 +volatile int gaokun_di_status = 0;
-+volatile int gaokun_di_lc_allowed = 0;
-+static mount_t gaokun_di_mount = NULL;
-+static uint64_t gaokun_di_exec_fileid = 0;
++volatile int gaokun_di_rollback = GAOKUN_DI_RB_NONE;
++volatile int gaokun_di_unmount_rc = 0;
++
++static const char *
++gaokun_di_rollback_name(int rb)
++{
++	switch (rb) {
++	case GAOKUN_DI_RB_NONE:
++		return "none";
++	case GAOKUN_DI_RB_STOCK:
++		return "stock";
++	case GAOKUN_DI_RB_UNMOUNT_FAILED:
++		return "unmount_failed";
++	case GAOKUN_DI_RB_STOCK_VERIFY_FAILED:
++		return "stock_verify_failed";
++	default:
++		return "unknown";
++	}
++}
 +
 +static int
 +gaokun_dynamic_island_sysctl SYSCTL_HANDLER_ARGS
@@ -48,12 +70,15 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +	if (req->newptr) {
 +		return EPERM;
 +	}
-+	char buf[80];
-+	int n = snprintf(buf, sizeof(buf), "GK3DI on=%d stage=%d rc=%d lc=%d",
-+	    gaokun_di_enabled,
-+	    __atomic_load_n(&gaokun_di_stage, __ATOMIC_ACQUIRE),
-+	    gaokun_di_status,
-+	    __atomic_load_n(&gaokun_di_lc_allowed, __ATOMIC_RELAXED));
++	char buf[128];
++	int on = __atomic_load_n(&gaokun_di_enabled, __ATOMIC_ACQUIRE);
++	int stage = __atomic_load_n(&gaokun_di_stage, __ATOMIC_ACQUIRE);
++	int rc = __atomic_load_n(&gaokun_di_status, __ATOMIC_ACQUIRE);
++	int rb = __atomic_load_n(&gaokun_di_rollback, __ATOMIC_ACQUIRE);
++	int urc = __atomic_load_n(&gaokun_di_unmount_rc, __ATOMIC_ACQUIRE);
++	int n = snprintf(buf, sizeof(buf),
++	    "GK3DI on=%d stage=%d rc=%d rb=%s urc=%d",
++	    on, stage, rc, gaokun_di_rollback_name(rb), urc);
 +	if (n < 0) {
 +		return EINVAL;
 +	}
@@ -134,6 +159,47 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +	return uerr;
 +}
 +
++static int
++gaokun_di_verify_stock(const char *point, const char *exec_path,
++    mount_t orig_mp_mount, mount_t data_mount, vfs_context_t ctx)
++{
++	vnode_t mp_vp = NULLVP;
++	int verr = vnode_lookup(point, VNODE_LOOKUP_NOFOLLOW_ANY, &mp_vp, ctx);
++	if (verr) {
++		return verr;
++	}
++	if (vnode_vtype(mp_vp) != VDIR || vnode_mount(mp_vp) != orig_mp_mount ||
++	    strcmp(vfs_statfs(vnode_mount(mp_vp))->f_fstypename, "bindfs") == 0) {
++		verr = EPERM;
++	}
++	vnode_put(mp_vp);
++	if (verr) {
++		return verr;
++	}
++
++	vnode_t exe_vp = NULLVP;
++	verr = vnode_lookup(exec_path, VNODE_LOOKUP_NOFOLLOW_ANY, &exe_vp, ctx);
++	if (verr) {
++		return verr;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_data_size);
++	if (vnode_vtype(exe_vp) != VREG || vnode_mount(exe_vp) != orig_mp_mount ||
++	    vnode_mount(exe_vp) == data_mount ||
++	    strcmp(vfs_statfs(vnode_mount(exe_vp))->f_fstypename, "bindfs") == 0) {
++		verr = EPERM;
++	} else if ((verr = vnode_getattr(exe_vp, &va, ctx)) != 0) {
++		/* preserve vnode_getattr error */
++	} else if (!VATTR_IS_SUPPORTED(&va, va_mode) || (va.va_mode & 0111) == 0 ||
++	    !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size == 0) {
++		verr = EPERM;
++	}
++	vnode_put(exe_vp);
++	return verr;
++}
++
 +static void
 +gaokun_dynamic_island_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
 +{
@@ -141,8 +207,10 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +	if (!PE_parse_boot_argn("gk-di", &enabled, sizeof(enabled)) || enabled != 1) {
 +		return;
 +	}
-+	gaokun_di_enabled = 1;
-+	gaokun_di_stage = 1;
++	__atomic_store_n(&gaokun_di_enabled, 1, __ATOMIC_RELEASE);
++	__atomic_store_n(&gaokun_di_stage, 1, __ATOMIC_RELEASE);
++	__atomic_store_n(&gaokun_di_rollback, GAOKUN_DI_RB_NONE, __ATOMIC_RELEASE);
++	__atomic_store_n(&gaokun_di_unmount_rc, 0, __ATOMIC_RELEASE);
 +
 +	static const char di_source[] =
 +	    NATIVE_OWNER_DATA_MOUNT_POINT "/private/var/gaokun3/dynamic-island/MenuBarAgent.app";
@@ -166,6 +234,7 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +	_Static_assert(sizeof(di_source) <= 0x100, "MenuBarAgent source path exceeds scratch slot");
 +
 +	vfs_context_t ctx = vfs_context_current();
++	mount_t orig_mp_mount = NULL;
 +	int error = 0;
 +	for (size_t i = 0; !error && i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
 +		error = gaokun_di_check(dirs[i], data_mount, VDIR, false);
@@ -179,19 +248,22 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +		if (!error) {
 +			if (vnode_vtype(mp_vp) != VDIR) {
 +				error = ENOTDIR;
-+			} else if (vnode_mount(mp_vp) == data_mount) {
++			} else if (vnode_mount(mp_vp) == data_mount ||
++			    strcmp(vfs_statfs(vnode_mount(mp_vp))->f_fstypename, "bindfs") == 0) {
 +				error = EPERM;
++			} else {
++				orig_mp_mount = vnode_mount(mp_vp);
 +			}
 +			vnode_put(mp_vp);
 +		}
 +	}
 +	if (!error) {
-+		gaokun_di_stage = 2;
++		__atomic_store_n(&gaokun_di_stage, 2, __ATOMIC_RELEASE);
 +		error = native_cryptex_os_bind(p, scratch, di_source, di_point,
 +		    MNT_NOSUID | MNT_DONTBROWSE);
 +	}
 +	if (!error) {
-+		gaokun_di_stage = 3;
++		__atomic_store_n(&gaokun_di_stage, 3, __ATOMIC_RELEASE);
 +		vnode_t probe = NULLVP;
 +		error = vnode_lookup(di_verify, VNODE_LOOKUP_NOFOLLOW_ANY, &probe, ctx);
 +		if (!error) {
@@ -203,31 +275,41 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +			    vnode_getattr(probe, &pva, ctx) != 0 ||
 +			    !VATTR_IS_SUPPORTED(&pva, va_fileid) || pva.va_fileid == 0) {
 +				error = EPERM;
-+			} else {
-+				gaokun_di_exec_fileid = pva.va_fileid;
-+				gaokun_di_mount = vnode_mount(probe);
 +			}
 +			vnode_put(probe);
 +		}
 +		if (!error) {
 +			__atomic_store_n(&gaokun_di_stage, 4, __ATOMIC_RELEASE);
 +		} else {
-+			gaokun_di_mount = NULL;
-+			gaokun_di_exec_fileid = 0;
 +			int uerr = gaokun_di_unmount(p, scratch, di_point, ctx);
-+			if (uerr) {
-+				printf("GK3DI post-bind rollback unmount rc=%d\n", uerr);
++			if (uerr != 0) {
++				__atomic_store_n(&gaokun_di_unmount_rc, uerr, __ATOMIC_RELEASE);
++				__atomic_store_n(&gaokun_di_rollback, GAOKUN_DI_RB_UNMOUNT_FAILED, __ATOMIC_RELEASE);
++				printf("GK3DI post-bind rollback unmount failed rc=%d (overlay may still shadow stock)\n", uerr);
++			} else {
++				int verr = gaokun_di_verify_stock(di_point, di_verify, orig_mp_mount, data_mount, ctx);
++				if (verr == 0) {
++					__atomic_store_n(&gaokun_di_unmount_rc, 0, __ATOMIC_RELEASE);
++					__atomic_store_n(&gaokun_di_rollback, GAOKUN_DI_RB_STOCK, __ATOMIC_RELEASE);
++				} else {
++					__atomic_store_n(&gaokun_di_unmount_rc, verr, __ATOMIC_RELEASE);
++					__atomic_store_n(&gaokun_di_rollback, GAOKUN_DI_RB_STOCK_VERIFY_FAILED, __ATOMIC_RELEASE);
++					printf("GK3DI post-bind rollback stock verify failed rc=%d\n", verr);
++				}
 +			}
 +		}
 +	}
-+	gaokun_di_status = error;
-+	printf("GK3DI on=1 stage=%d rc=%d\n", gaokun_di_stage, gaokun_di_status);
++	__atomic_store_n(&gaokun_di_status, error, __ATOMIC_RELEASE);
++	printf("GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\n",
++	    gaokun_di_stage, gaokun_di_status,
++	    gaokun_di_rollback_name(gaokun_di_rollback),
++	    gaokun_di_unmount_rc);
 +}
 +
  static int
  native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -9812,12 +10008,78 @@
+@@ -9812,6 +10094,7 @@
  	if (!error) native_owner_macos_addon_sbin(p, scratch);
  	if (!error) native_owner_macos_boot_shims(p, scratch);
  	if (!error) native_gpu_addon_release();
@@ -235,87 +317,3 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
  done:
  	if (data_root) vnode_put(data_root);
  	native_owner_data_status = error;
- 	return error;
- }
- #endif
-+
-+bool gaokun_di_launch_constraint_match(proc_t curp, struct image_params *imgp);
-+bool
-+gaokun_di_launch_constraint_match(proc_t curp, struct image_params *imgp)
-+{
-+#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-+	if (gaokun_di_enabled != 1 || __atomic_load_n(&gaokun_di_stage, __ATOMIC_ACQUIRE) != 4 ||
-+	    gaokun_di_mount == NULL || gaokun_di_exec_fileid == 0) {
-+		return false;
-+	}
-+	if (curp == NULL || imgp == NULL || imgp->ip_mac_return != 0 || imgp->ip_cs_error != OS_REASON_NULL) {
-+		return false;
-+	}
-+	vnode_t vp = imgp->ip_vp;
-+	if (vp == NULLVP || vnode_vtype(vp) != VREG || vnode_mount(vp) != gaokun_di_mount ||
-+	    strcmp(vfs_statfs(vnode_mount(vp))->f_fstypename, "bindfs") != 0) {
-+		return false;
-+	}
-+	proc_t caller = current_proc();
-+	const struct _posix_spawnattr *psa = (const struct _posix_spawnattr *)imgp->ip_px_sa;
-+	if (caller == NULL || proc_original_ppid(curp) != 1 || psa == NULL ||
-+	    psa->psa_launch_type != CS_LAUNCH_TYPE_SYSTEM_SERVICE) {
-+		return false;
-+	}
-+	bool caller_ok = false;
-+	if ((imgp->ip_flags & IMGPF_SPAWN) != 0 && proc_getpid(caller) == 1) {
-+		caller_ok = true;
-+	} else if ((imgp->ip_flags & IMGPF_EXEC) != 0 && proc_original_ppid(caller) == 1 &&
-+	    (proc_getcsflags(caller) & (CS_VALID | CS_SIGNED)) == (CS_VALID | CS_SIGNED) &&
-+	    csproc_get_platform_binary(caller) != 0) {
-+		struct cs_blob *cblob = csproc_get_blob(caller);
-+		const char *cident = (cblob != NULL &&
-+		    csblob_get_validation_category(cblob) == CS_VALIDATION_CATEGORY_PLATFORM) ?
-+		    csblob_get_identity(cblob) : NULL;
-+		if (cident != NULL && strcmp(cident, "com.apple.xpc.proxy") == 0) {
-+			caller_ok = true;
-+		}
-+	}
-+	if (!caller_ok) {
-+		return false;
-+	}
-+	struct vnode_attr va;
-+	VATTR_INIT(&va);
-+	VATTR_WANTED(&va, va_fileid);
-+	if (vnode_getattr(vp, &va, vfs_context_current()) != 0 ||
-+	    !VATTR_IS_SUPPORTED(&va, va_fileid) || va.va_fileid != gaokun_di_exec_fileid) {
-+		return false;
-+	}
-+	struct cs_blob *blob = csproc_get_blob(curp);
-+	if (blob == NULL || csproc_get_platform_binary(curp) == 0 ||
-+	    csblob_get_validation_category(blob) != CS_VALIDATION_CATEGORY_PLATFORM ||
-+	    (proc_getcsflags(curp) & (CS_VALID | CS_SIGNED)) != (CS_VALID | CS_SIGNED)) {
-+		return false;
-+	}
-+	const char *ident = csblob_get_identity(blob);
-+	if (ident == NULL || strcmp(ident, "com.apple.MenuBarAgent") != 0) {
-+		return false;
-+	}
-+	__atomic_fetch_add(&gaokun_di_lc_allowed, 1, __ATOMIC_RELAXED);
-+	return true;
-+#else
-+#pragma unused(curp, imgp)
-+	return false;
-+#endif
-+}
- 
- static int
- load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
---- a/security/mac_process.c
-+++ b/security/mac_process.c
-@@ -927,6 +927,10 @@
- 	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
- 		return 0;
- 	}
-+	extern bool gaokun_di_launch_constraint_match(proc_t curp, struct image_params *imgp);
-+	if (gaokun_di_launch_constraint_match(curp, imgp)) {
-+		return 0;
-+	}
- 	char *fatal_failure_desc = NULL;
- 	size_t fatal_failure_desc_len = 0;
- 

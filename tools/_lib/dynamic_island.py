@@ -1305,18 +1305,44 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
         (stage / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n")
 
         _validate_existing_output_dir(out_dir)
+        backup_container: Path | None = None
         backup: Path | None = None
         if out_dir.exists():
-            backup = Path(tmp) / "prev"
-            os.rename(out_dir, backup)
-        try:
-            os.rename(stage, out_dir)
-        except BaseException:
-            if backup is not None and backup.exists() and not out_dir.exists():
+            backup_container = Path(
+                tempfile.mkdtemp(prefix=f".{out_dir.name}.backup-", dir=out_dir.parent)
+            )
+            backup = backup_container / out_dir.name
+            try:
+                os.rename(out_dir, backup)
+            except BaseException:
                 try:
-                    os.rename(backup, out_dir)
+                    backup_container.rmdir()
                 except OSError:
                     pass
+                raise
+        try:
+            os.rename(stage, out_dir)
+        except BaseException as publish_exc:
+            if backup is not None and backup.exists():
+                if out_dir.exists() or out_dir.is_symlink():
+                    raise RuntimeError(
+                        f"failed to publish {out_dir} and target path reappeared before rollback; "
+                        f"previous output preserved at {backup}"
+                    ) from publish_exc
+                try:
+                    os.rename(backup, out_dir)
+                except OSError as restore_exc:
+                    raise RuntimeError(
+                        f"failed to publish {out_dir} and failed to restore previous output "
+                        f"({restore_exc}); previous output preserved at {backup}"
+                    ) from publish_exc
+                if backup_container is not None:
+                    try:
+                        backup_container.rmdir()
+                    except OSError:
+                        pass
             raise
+        if backup_container is not None:
+            shutil.rmtree(backup_container)
 
     return manifest

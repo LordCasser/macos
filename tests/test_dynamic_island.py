@@ -100,9 +100,7 @@ def _extract_added_c_from_patch() -> str:
     blocks: list[str] = []
     collecting = False
     for line in lines:
-        if line.startswith("--- a/security/mac_process.c"):
-            break
-        if line.startswith("+volatile int gaokun_di_enabled") or line.startswith("+bool gaokun_di_launch_constraint_match("):
+        if line.startswith("+enum gaokun_di_rollback_state"):
             collecting = True
         if collecting:
             if line.startswith("+"):
@@ -111,7 +109,9 @@ def _extract_added_c_from_patch() -> str:
                 collecting = False
     code = "\n".join(blocks) + "\n"
     assert "gaokun_dynamic_island_prepare" in code
-    assert "gaokun_di_launch_constraint_match" in code
+    assert "gaokun_di_verify_stock" in code
+    assert "gaokun_di_unmount" in code
+    assert "gaokun_di_launch_constraint_match" not in code
     return code
 
 
@@ -594,10 +594,100 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 self.assertEqual((out_dir / "SHA256SUMS").read_text(), prev_sums)
                 self.assertTrue((out_dir / "MenuBarAgent.app" / di.EXECUTABLE_REL).is_file())
 
-                # Subsequent clean rebuild replaces the prior managed output cleanly.
+                # Subsequent clean rebuild replaces the prior managed output cleanly and removes backup dir.
                 updated = di.build_bundle(src_app, out_dir)
                 self.assertEqual(updated["patch_version"], 6)
                 self.assertEqual(json.loads((out_dir / di.MANIFEST_NAME).read_text())["patch_version"], 6)
+                leftover_backups = list(root.glob(f".{out_dir.name}.backup-*"))
+                self.assertEqual(leftover_backups, [])
+
+    def test_build_bundle_preserves_sibling_backup_on_double_failure_and_reappearance(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_app, fake_run, fake_check_output = self._make_fake_codesign_env(root)
+
+            with (
+                mock.patch.object(di.sp, "run", side_effect=fake_run),
+                mock.patch.object(di.sp, "check_output", side_effect=fake_check_output),
+                mock.patch.object(di.shutil, "which", return_value=None),
+            ):
+                # (a) Publish rename fails AND restore rename ALSO fails -> old output MUST survive
+                #     outside TemporaryDirectory at the exact sibling backup path reported in the error.
+                out_double = root / "double-fail"
+                di.build_bundle(src_app, out_double)
+                m = json.loads((out_double / di.MANIFEST_NAME).read_text())
+                m["patch_version"] = 5
+                (out_double / di.MANIFEST_NAME).write_text(json.dumps(m, indent=2) + "\n")
+                orig_mod = (out_double / di.MODULE_NAME).read_bytes()
+                orig_sums = (out_double / "SHA256SUMS").read_text()
+
+                real_rename = os.rename
+                resolved_double = out_double.resolve()
+
+                def double_fail_rename(src_p, dst_p):
+                    if Path(dst_p) == resolved_double and Path(src_p).name == "out":
+                        raise OSError("simulated publish fail")
+                    if Path(dst_p) == resolved_double and ".backup-" in str(src_p):
+                        raise OSError("simulated restore fail")
+                    return real_rename(src_p, dst_p)
+
+                with mock.patch.object(di.os, "rename", side_effect=double_fail_rename):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        di.build_bundle(src_app, out_double)
+                msg = str(ctx.exception)
+                self.assertIsInstance(ctx.exception.__cause__, OSError)
+                self.assertIn("simulated restore fail", msg)
+                self.assertIn("previous output preserved at ", msg)
+                backup_path = Path(msg.split("previous output preserved at ", 1)[1].strip())
+                self.assertTrue(backup_path.is_dir())
+                self.assertEqual(backup_path.parent.parent, root.resolve())
+                self.assertTrue(backup_path.parent.name.startswith(f".{out_double.name}.backup-"))
+                self.assertEqual(json.loads((backup_path / di.MANIFEST_NAME).read_text())["patch_version"], 5)
+                self.assertEqual((backup_path / di.MODULE_NAME).read_bytes(), orig_mod)
+                self.assertEqual((backup_path / "SHA256SUMS").read_text(), orig_sums)
+                self.assertTrue((backup_path / "MenuBarAgent.app" / di.EXECUTABLE_REL).is_file())
+                self.assertEqual(list(root.glob(".di-stage-*")), [])
+
+                # (b) Publish fails AND out_dir reappears between renames (both directory and symlink) ->
+                #     reappeared path stays untouched AND old output survives at reported sibling backup.
+                for kind in ("dir", "symlink"):
+                    with self.subTest(reappeared=kind):
+                        out_re = root / f"reappear-{kind}"
+                        di.build_bundle(src_app, out_re)
+                        m2 = json.loads((out_re / di.MANIFEST_NAME).read_text())
+                        m2["patch_version"] = 5
+                        (out_re / di.MANIFEST_NAME).write_text(json.dumps(m2, indent=2) + "\n")
+                        orig_mod2 = (out_re / di.MODULE_NAME).read_bytes()
+                        resolved_re = out_re.resolve()
+                        re_target = root / f"external-{kind}"
+                        re_target.mkdir()
+                        (re_target / "concurrent.txt").write_text("concurrent-owner\n")
+
+                        def reappear_rename(src_p, dst_p):
+                            if Path(dst_p) == resolved_re and Path(src_p).name == "out":
+                                if kind == "dir":
+                                    resolved_re.mkdir()
+                                    (resolved_re / "concurrent.txt").write_text("concurrent-dir\n")
+                                else:
+                                    resolved_re.symlink_to(re_target)
+                                raise OSError("simulated publish fail after target reappeared")
+                            return real_rename(src_p, dst_p)
+
+                        with mock.patch.object(di.os, "rename", side_effect=reappear_rename):
+                            with self.assertRaises(RuntimeError) as ctx2:
+                                di.build_bundle(src_app, out_re)
+                        msg2 = str(ctx2.exception)
+                        self.assertIsInstance(ctx2.exception.__cause__, OSError)
+                        self.assertIn("target path reappeared before rollback", msg2)
+                        backup_path2 = Path(msg2.split("previous output preserved at ", 1)[1].strip())
+                        self.assertTrue(backup_path2.is_dir())
+                        self.assertEqual(json.loads((backup_path2 / di.MANIFEST_NAME).read_text())["patch_version"], 5)
+                        self.assertEqual((backup_path2 / di.MODULE_NAME).read_bytes(), orig_mod2)
+                        if kind == "dir":
+                            self.assertEqual((out_re / "concurrent.txt").read_text(), "concurrent-dir\n")
+                        else:
+                            self.assertTrue(out_re.is_symlink())
+                            self.assertEqual((re_target / "concurrent.txt").read_text(), "concurrent-owner\n")
 
 
 class TestDynamicIslandTrustCache(unittest.TestCase):
@@ -671,9 +761,9 @@ class TestDynamicIslandTrustCache(unittest.TestCase):
             ).encode()
             (root / "unixnu.toml").write_bytes(menu)
             (root / "kernel-d31.macho").write_bytes(
-                b"gk-di\0GK3DI on=1 stage=%d rc=%d\n"
-                b"GK3DI on=%d stage=%d rc=%d lc=%d\0"
-                b"gaokun_dynamic_island\0com.apple.MenuBarAgent\0com.apple.xpc.proxy\0"
+                b"gk-di\0GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\n"
+                b"GK3DI on=%d stage=%d rc=%d rb=%s urc=%d\0"
+                b"gaokun_dynamic_island\0unmount_failed\0stock_verify_failed\0"
             )
             wifi_tc = folder / "Wifi.trustcache"
             wifi_tc.write_bytes(base_tc)
@@ -848,9 +938,9 @@ class TestDynamicIslandTrustCache(unittest.TestCase):
             stub = work / "stub"
             stub.write_bytes(b"x")
             (root / "kernel-d31.macho").write_bytes(
-                b"gk-di\0GK3DI on=1 stage=%d rc=%d\n"
-                b"GK3DI on=%d stage=%d rc=%d lc=%d\0"
-                b"gaokun_dynamic_island\0com.apple.MenuBarAgent\0com.apple.xpc.proxy\0"
+                b"gk-di\0GK3DI on=1 stage=%d rc=%d rb=%s urc=%d\n"
+                b"GK3DI on=%d stage=%d rc=%d rb=%s urc=%d\0"
+                b"gaokun_dynamic_island\0unmount_failed\0stock_verify_failed\0"
             )
             menu = (
                 '[[driver]]\npath = "Drivers/Gaokun3SlBounce.efi"\n'
@@ -970,16 +1060,20 @@ class TestDynamicIslandKernelOverlay(unittest.TestCase):
 
     def test_patch_applies_zero_fuzz_and_preserves_downstream_patches(self):
         patch_text = PATCH.read_text()
-        self.assertIn("--- a/security/mac_process.c", patch_text)
-        self.assertIn("+	if (gaokun_di_launch_constraint_match(curp, imgp)) {", patch_text)
+        self.assertIn("--- a/bsd/kern/kern_exec.c", patch_text)
+        self.assertNotIn("security/mac_process.c", patch_text)
+        self.assertNotIn("gaokun_di_launch_constraint_match", patch_text)
         self.assertNotIn("no-lc=1", patch_text)
+        self.assertIn("gaokun_di_verify_stock", patch_text)
+        self.assertIn("unmount_failed", patch_text)
+        self.assertIn("stock_verify_failed", patch_text)
 
         feed_root = next((p for p in XNU_FEED_ROOT_CANDIDATES if (p / "bsd/kern/kern_exec.c").is_file()), None)
         plist_path = next((p for p in XNU_PATCHLIST_CANDIDATES if p.is_file()), None)
         if feed_root is None or plist_path is None:
             self.skipTest("26C62 XNU feed not staged locally")
 
-        targets = ("bsd/kern/kern_exec.c", "security/mac_process.c")
+        targets = ("bsd/kern/kern_exec.c",)
 
         def extract_target_diffs(p: Path) -> str:
             txt = p.read_text(errors="replace")
@@ -1018,14 +1112,14 @@ class TestDynamicIslandKernelOverlay(unittest.TestCase):
                         input=sub, text=True, cwd=t, check=True, capture_output=True,
                     )
 
-            # Zero-fuzz apply of dynamic-island-overlay.patch across both kern_exec.c and mac_process.c.
+            # Zero-fuzz apply of dynamic-island-overlay.patch on bsd/kern/kern_exec.c.
             subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=t, check=True, capture_output=True, text=True)
             subprocess.run(
                 ["patch", "-p1", "--fuzz=0", "--batch", "--no-backup-if-mismatch"],
                 input=patch_text, text=True, cwd=t, check=True, capture_output=True,
             )
 
-            # Every subsequent board patch touching kern_exec.c or mac_process.c must still apply cleanly.
+            # Every subsequent board patch touching kern_exec.c must still apply cleanly.
             for p in post:
                 sub = extract_target_diffs(p)
                 if sub:
@@ -1036,7 +1130,8 @@ class TestDynamicIslandKernelOverlay(unittest.TestCase):
 
     def test_kernel_overlay_c_logic_under_asan_ubsan(self):
         """Compile the exact C code from dynamic-island-overlay.patch under ASan/UBSan
-        and exhaustively exercise overlay mount logic and scoped launch-constraint matching."""
+        and exhaustively exercise overlay mount logic, explicit rollback state reporting,
+        unmount error handling (EBUSY/non-EBUSY/copyout), and post-unmount stock verification."""
         added_c = _extract_added_c_from_patch()
         harness = r"""
 #include <assert.h>
@@ -1046,8 +1141,6 @@ class TestDynamicIslandKernelOverlay(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 
-#define XNU_OWNER_DATA_MOUNT 1
-#define XNU_TARGET_OS_OSX 1
 #define NATIVE_OWNER_DATA_MOUNT_POINT "/System/Volumes/Data"
 #define VNODE_LOOKUP_NOFOLLOW_ANY 0x80
 #define MNT_NOSUID 0x00000008
@@ -1060,18 +1153,9 @@ class TestDynamicIslandKernelOverlay(unittest.TestCase):
 #define CTLFLAG_LOCKED 0x00400000
 #define OID_AUTO (-1)
 #define NULLVP ((vnode_t)NULL)
-#define OS_REASON_NULL NULL
-#define IMGPF_SPAWN 0x00000010u
-#define IMGPF_EXEC 0x00000100u
-#define CS_VALID 0x00000001u
-#define CS_SIGNED 0x20000000u
-#define CS_LAUNCH_TYPE_NONE 0
-#define CS_LAUNCH_TYPE_SYSTEM_SERVICE 1
-#define CS_VALIDATION_CATEGORY_INVALID 0u
-#define CS_VALIDATION_CATEGORY_PLATFORM 1u
 
 typedef uint64_t user_addr_t;
-typedef int pid_t;
+typedef struct proc *proc_t;
 typedef struct vfs_context *vfs_context_t;
 typedef struct statfs_mock { char f_fstypename[16]; } statfs_mock_t;
 typedef struct mount { statfs_mock_t sfs; } *mount_t;
@@ -1086,32 +1170,6 @@ typedef struct vnode {
     uint64_t fileid;
     int ref;
 } *vnode_t;
-
-struct cs_blob {
-    int platform_binary;
-    unsigned int validation_category;
-    const char *identity;
-};
-
-struct proc {
-    pid_t pid;
-    pid_t orig_ppid;
-    uint32_t csflags;
-    struct cs_blob *blob;
-};
-typedef struct proc *proc_t;
-
-struct _posix_spawnattr {
-    uint8_t psa_launch_type;
-};
-
-struct image_params {
-    vnode_t ip_vp;
-    uint32_t ip_flags;
-    int ip_mac_return;
-    void *ip_cs_error;
-    void *ip_px_sa;
-};
 
 struct vnode_attr {
     uint32_t wanted;
@@ -1170,12 +1228,17 @@ static bool g_bind_updates_verify = true;
 static bool g_bind_verify_present = true;
 static uint64_t g_bind_verify_fileid = 0x51a7f00du;
 static int g_getattr_err = 0;
+static int g_copyout_rc = 0;
 static int g_unmount_calls = 0;
 static int g_unmount_flags_history[4] = {0, 0, 0, 0};
 static int g_unmount_busy_once = 0;
 static int g_unmount_rc = 0;
+static bool g_unmount_restores_stock = true;
+static bool g_stock_after_unmount_present = true;
+static uint16_t g_stock_after_unmount_mode = 0755;
+static uint64_t g_stock_after_unmount_size = 4096;
+static mount_t g_stock_after_unmount_exe_mnt = NULL;
 static char g_scratch_path[256];
-static proc_t g_current_proc = NULL;
 
 struct unmount_args {
     user_addr_t path;
@@ -1185,6 +1248,9 @@ struct unmount_args {
 static int copyout(const void *kaddr, user_addr_t uaddr, size_t len) {
     assert(uaddr == 0x440u);
     assert(len > 0 && len <= sizeof(g_scratch_path));
+    if (g_copyout_rc != 0) {
+        return g_copyout_rc;
+    }
     memcpy(g_scratch_path, kaddr, len);
     return 0;
 }
@@ -1207,17 +1273,22 @@ static int unmount(proc_t p, struct unmount_args *uap, int32_t *retval) {
     }
     assert(g_bind_mounted);
     g_bind_mounted = false;
-    /* Expose stock MenuBarAgent.app again on the system mount. */
+    if (!g_unmount_restores_stock) {
+        /* Simulate bogus/stale mount state after unmount returns 0 */
+        return 0;
+    }
     for (size_t i = 0; i < g_fs_n; ++i) {
         if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app") == 0) {
             g_fs[i].vn.mnt = &g_sys_mnt;
             g_fs[i].vn.type = VDIR;
             g_fs[i].present = true;
         } else if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent") == 0) {
-            g_fs[i].vn.mnt = &g_sys_mnt;
+            g_fs[i].vn.mnt = g_stock_after_unmount_exe_mnt ? g_stock_after_unmount_exe_mnt : &g_sys_mnt;
             g_fs[i].vn.type = VREG;
+            g_fs[i].vn.mode = g_stock_after_unmount_mode;
+            g_fs[i].vn.size = g_stock_after_unmount_size;
             g_fs[i].vn.fileid = 301u;
-            g_fs[i].present = true;
+            g_fs[i].present = g_stock_after_unmount_present;
         }
     }
     return 0;
@@ -1228,14 +1299,6 @@ static mount_t vnode_mount(vnode_t vp) { return vp->mnt; }
 static enum vtype vnode_vtype(vnode_t vp) { return vp->type; }
 static statfs_mock_t *vfs_statfs(mount_t m) { return &m->sfs; }
 static void vnode_put(vnode_t vp) { assert(vp->ref > 0); vp->ref--; g_live_refs--; }
-static proc_t current_proc(void) { return g_current_proc; }
-static pid_t proc_getpid(proc_t p) { return p->pid; }
-static pid_t proc_original_ppid(proc_t p) { return p->orig_ppid; }
-static uint32_t proc_getcsflags(proc_t p) { return p->csflags; }
-static struct cs_blob *csproc_get_blob(proc_t p) { return p ? p->blob : NULL; }
-static int csproc_get_platform_binary(proc_t p) { return (p && p->blob) ? p->blob->platform_binary : 0; }
-static unsigned int csblob_get_validation_category(struct cs_blob *b) { return b->validation_category; }
-static const char *csblob_get_identity(struct cs_blob *b) { return b->identity; }
 
 static bool PE_parse_boot_argn(const char *name, void *buf, int sz) {
     assert(strcmp(name, "gk-di") == 0);
@@ -1316,18 +1379,22 @@ static void reset_fs(void) {
     g_bind_verify_present = true;
     g_bind_verify_fileid = 0x51a7f00du;
     g_getattr_err = 0;
+    g_copyout_rc = 0;
     g_unmount_calls = 0;
     memset(g_unmount_flags_history, 0, sizeof(g_unmount_flags_history));
     g_unmount_busy_once = 0;
     g_unmount_rc = 0;
+    g_unmount_restores_stock = true;
+    g_stock_after_unmount_present = true;
+    g_stock_after_unmount_mode = 0755;
+    g_stock_after_unmount_size = 4096;
+    g_stock_after_unmount_exe_mnt = NULL;
     memset(g_scratch_path, 0, sizeof(g_scratch_path));
-    g_current_proc = NULL;
     gaokun_di_enabled = 0;
     gaokun_di_stage = 0;
     gaokun_di_status = 0;
-    gaokun_di_lc_allowed = 0;
-    gaokun_di_mount = NULL;
-    gaokun_di_exec_fileid = 0;
+    gaokun_di_rollback = GAOKUN_DI_RB_NONE;
+    gaokun_di_unmount_rc = 0;
 
     const char *dirs[] = {
         "/System/Volumes/Data/private/var/gaokun3",
@@ -1363,264 +1430,123 @@ static void check_sysctl(const char *expected) {
 }
 
 int main(void) {
-    /* 1. Default OFF (boot-arg absent or 0): zero VFS calls, zero mounts, LC matcher always false. */
+    /* 1. Default OFF (boot-arg absent or 0): zero VFS calls, zero mounts. */
     reset_fs();
     g_boot_di = -1;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
     assert(g_lookups == 0 && g_bind_calls == 0 && g_live_refs == 0);
-    check_sysctl("GK3DI on=0 stage=0 rc=0 lc=0");
+    check_sysctl("GK3DI on=0 stage=0 rc=0 rb=none urc=0");
 
     reset_fs();
     g_boot_di = 0;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
     assert(g_lookups == 0 && g_bind_calls == 0 && g_live_refs == 0);
-    check_sysctl("GK3DI on=0 stage=0 rc=0 lc=0");
+    check_sysctl("GK3DI on=0 stage=0 rc=0 rb=none urc=0");
 
-    /* 2. Valid gk-di=1 boot: non-union read-only bindfs mount succeeds (stage=4, rc=0) and captures mount + fileid. */
+    /* 2. Valid gk-di=1 boot: non-union read-only bindfs mount succeeds (stage=4, rc=0, rb=none). */
     reset_fs();
     g_boot_di = 1;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 1);
+    assert(g_bind_calls == 1 && g_unmount_calls == 0);
     assert((g_bind_flags & MNT_UNION) == 0);
     assert(g_bind_flags == (MNT_NOSUID | MNT_DONTBROWSE));
     assert(g_live_refs == 0);
-    assert(gaokun_di_mount == &g_bind_mnt);
-    assert(gaokun_di_exec_fileid == 0x51a7f00du);
-    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=0");
+    check_sysctl("GK3DI on=1 stage=4 rc=0 rb=none urc=0");
 
-    /* 2b. Scoped launch-constraint matcher: direct launchd + xpcproxy SETEXEC + every negative branch. */
-    struct proc launchd = { 1, 0, CS_VALID | CS_SIGNED, NULL };
-    struct cs_blob xpcproxy_blob = { 1, CS_VALIDATION_CATEGORY_PLATFORM, "com.apple.xpc.proxy" };
-    struct proc xpcproxy = { 314, 1, CS_VALID | CS_SIGNED, &xpcproxy_blob };
-    struct cs_blob valid_blob = { 1, CS_VALIDATION_CATEGORY_PLATFORM, "com.apple.MenuBarAgent" };
-    struct proc child = { 409, 1, CS_VALID | CS_SIGNED, &valid_blob };
-    struct _posix_spawnattr psa = { CS_LAUNCH_TYPE_SYSTEM_SERVICE };
-    struct vnode target_vp = { &g_bind_mnt, VREG, 0, 0755, 1, 4096, 0x51a7f00du, 1 };
-    struct image_params imgp = { &target_vp, IMGPF_SPAWN, 0, OS_REASON_NULL, &psa };
-    g_current_proc = &launchd;
-
-    /* Positive 1: direct launchd (PID 1) posix_spawn */
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == true);
-    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=1");
-
-    /* Positive 2: xpcproxy POSIX_SPAWN_SETEXEC trampoline (real macOS LaunchAgent path) */
-    g_current_proc = &xpcproxy;
-    imgp.ip_flags = IMGPF_EXEC;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == true);
-    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=2");
-
-    /* Negative xpcproxy / IMGPF_EXEC cases */
-    /* Wrong flag: xpcproxy without IMGPF_EXEC (PID != 1 cannot use direct launchd branch) */
-    imgp.ip_flags = IMGPF_SPAWN;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_flags = IMGPF_EXEC;
-    /* Plain execve (psa == NULL) from xpcproxy must fail */
-    imgp.ip_px_sa = NULL;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_px_sa = &psa;
-    /* Non-xpcproxy platform binary launched by PID 1 doing SETEXEC must fail */
-    xpcproxy_blob.identity = "com.apple.loginwindow";
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy_blob.identity = NULL;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy_blob.identity = "com.apple.xpc.proxy";
-    /* Unsigned / non-platform / wrong-category / null-blob xpcproxy must fail */
-    xpcproxy.csflags = CS_VALID;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy.csflags = CS_SIGNED;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy.csflags = CS_VALID | CS_SIGNED;
-    xpcproxy_blob.platform_binary = 0;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy_blob.platform_binary = 1;
-    xpcproxy_blob.validation_category = CS_VALIDATION_CATEGORY_INVALID;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy_blob.validation_category = CS_VALIDATION_CATEGORY_PLATFORM;
-    xpcproxy.blob = NULL;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy.blob = &xpcproxy_blob;
-    /* xpcproxy not originally spawned by PID 1 must fail */
-    xpcproxy.orig_ppid = 501;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    xpcproxy.orig_ppid = 1;
-
-    /* Restore direct launchd state for remaining negative checks */
-    g_current_proc = &launchd;
-    imgp.ip_flags = IMGPF_SPAWN;
-
-    /* Negative: null args / prior MAC or CS failure */
-    assert(gaokun_di_launch_constraint_match(NULL, &imgp) == false);
-    assert(gaokun_di_launch_constraint_match(&child, NULL) == false);
-    imgp.ip_mac_return = EACCES;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_mac_return = 0;
-    imgp.ip_cs_error = (void *)1;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_cs_error = OS_REASON_NULL;
-
-    /* Negative: vnode null / wrong type / wrong mount / reused non-bindfs mount / wrong fileid / getattr error */
-    imgp.ip_vp = NULLVP;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_vp = &target_vp;
-    target_vp.type = VDIR;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    target_vp.type = VREG;
-    target_vp.mnt = &g_sys_mnt;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    target_vp.mnt = &g_data_mnt;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    target_vp.mnt = &g_bind_mnt;
-    strcpy(g_bind_mnt.sfs.f_fstypename, "apfs");
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    strcpy(g_bind_mnt.sfs.f_fstypename, "bindfs");
-    target_vp.fileid = 0xdeadbeefu;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    target_vp.fileid = 0x51a7f00du;
-    g_getattr_err = EIO;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    g_getattr_err = 0;
-
-    /* Negative: neither IMGPF_SPAWN nor IMGPF_EXEC / caller not PID 1 / orig_ppid != 1 / wrong launch type */
-    imgp.ip_flags = 0;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_flags = IMGPF_SPAWN;
-    launchd.pid = 501;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    launchd.pid = 1;
-    child.orig_ppid = 501;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    child.orig_ppid = 1;
-    imgp.ip_px_sa = NULL;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    imgp.ip_px_sa = &psa;
-    psa.psa_launch_type = CS_LAUNCH_TYPE_NONE;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    psa.psa_launch_type = 3;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    psa.psa_launch_type = CS_LAUNCH_TYPE_SYSTEM_SERVICE;
-
-    /* Negative: missing blob / non-platform / wrong validation category / missing CS flags / wrong identity */
-    child.blob = NULL;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    child.blob = &valid_blob;
-    valid_blob.platform_binary = 0;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    valid_blob.platform_binary = 1;
-    valid_blob.validation_category = CS_VALIDATION_CATEGORY_INVALID;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    valid_blob.validation_category = CS_VALIDATION_CATEGORY_PLATFORM;
-    child.csflags = CS_VALID;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    child.csflags = CS_SIGNED;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    child.csflags = CS_VALID | CS_SIGNED;
-    valid_blob.identity = "com.apple.Safari";
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    valid_blob.identity = NULL;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    valid_blob.identity = "com.apple.MenuBarAgent";
-
-    /* Negative: disabled or stage != 4 */
-    gaokun_di_stage = 3;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    gaokun_di_stage = 4;
-    gaokun_di_enabled = 0;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
-    gaokun_di_enabled = 1;
-
-    /* None of the negative checks incremented lc. */
-    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=2");
-    /* Still succeeds on subsequent gui/501 xpcproxy relaunch once all invariants hold. */
-    g_current_proc = &xpcproxy;
-    imgp.ip_flags = IMGPF_EXEC;
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == true);
-    check_sysctl("GK3DI on=1 stage=4 rc=0 lc=3");
-
-    /* 3. Missing source bundle falls back cleanly (ENOENT, 0 mounts). */
+    /* 3. Missing source bundle falls back cleanly before bind (ENOENT, 0 mounts). */
     reset_fs();
     g_boot_di = 1;
     g_fs[2].present = false;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 0 && g_live_refs == 0);
-    assert(gaokun_di_stage == 1 && gaokun_di_status == ENOENT);
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    assert(g_bind_calls == 0 && g_unmount_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=2 rb=none urc=0");
 
     /* 4. Non-root owner or group/world-writable backing dir refused (EPERM). */
     reset_fs();
     g_boot_di = 1;
     g_fs[2].vn.uid = 501;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=1 rb=none urc=0");
 
     reset_fs();
     g_boot_di = 1;
     g_fs[6].vn.mode = 0775;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=1 rb=none urc=0");
 
     /* 5. Non-executable binary or hardlink (nlink != 1) refused (EPERM). */
     reset_fs();
     g_boot_di = 1;
     g_fs[6].vn.mode = 0644;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=1 rb=none urc=0");
 
     reset_fs();
     g_boot_di = 1;
     g_fs[6].vn.nlink = 2;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=1 rb=none urc=0");
 
-    /* 6. Mount point on Data volume refused (EPERM). */
+    /* 6. Mount point on Data volume or already bindfs refused before bind (EPERM). */
     reset_fs();
     g_boot_di = 1;
     g_fs[9].vn.mnt = &g_data_mnt;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 0 && g_live_refs == 0 && gaokun_di_stage == 1 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=1 rb=none urc=0");
 
-    /* 7. Mount failure records stage=2 and error cleanly. */
+    reset_fs();
+    g_boot_di = 1;
+    g_fs[9].vn.mnt = &g_bind_mnt;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=1 rc=1 rb=none urc=0");
+
+    /* 7. Mount failure records stage=2 and error cleanly without claiming rollback. */
     reset_fs();
     g_boot_di = 1;
     g_bind_rc = EACCES;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 2 && gaokun_di_status == EACCES);
+    assert(g_bind_calls == 1 && g_unmount_calls == 0 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=2 rc=13 rb=none urc=0");
 
-    /* 8. Post-mount probe failure MUST unmount di_point cleanly and restore stock MenuBarAgent. */
-    /* 8a. Probe sees non-bindfs mount -> EPERM, unmounts di_point, zeroes mount/fileid. */
+    /* 8. Post-mount probe failure rollback & explicit status separation: */
+    /* 8a. Probe sees non-bindfs mount -> EPERM, unmounts di_point, verifies stock -> rb=stock urc=0. */
     reset_fs();
     g_boot_di = 1;
     g_bind_updates_verify = false;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
     assert(g_bind_calls == 1 && g_unmount_calls == 1 && !g_bind_mounted);
     assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
-    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
-    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
+    assert(g_live_refs == 0);
     assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt && g_fs[10].present);
-    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock urc=0");
 
-    /* 8b. Probe sees zero fileid -> EPERM, unmounts di_point, restores stock MenuBarAgent. */
+    /* 8b. Probe sees zero fileid -> EPERM, unmounts di_point, verifies stock -> rb=stock urc=0. */
     reset_fs();
     g_boot_di = 1;
     g_bind_verify_fileid = 0;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
     assert(g_bind_calls == 1 && g_unmount_calls == 1 && !g_bind_mounted);
     assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
-    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
-    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
-    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock urc=0");
 
-    /* 8c. Post-bind vnode_lookup(di_verify) fails (ENOENT) -> unmounts di_point cleanly. */
+    /* 8c. Post-bind vnode_lookup(di_verify) fails (ENOENT) -> unmounts + verifies stock -> rb=stock urc=0. */
     reset_fs();
     g_boot_di = 1;
     g_bind_verify_present = false;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
     assert(g_bind_calls == 1 && g_unmount_calls == 1 && !g_bind_mounted);
     assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
-    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == ENOENT);
-    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
-    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt && g_fs[10].present);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=2 rb=stock urc=0");
 
-    /* 8d. EBUSY on normal unmount triggers MNT_NOFOLLOW | MNT_FORCE fallback cleanly. */
+    /* 8d. Single transient EBUSY escalates once to MNT_NOFOLLOW|MNT_FORCE, then verifies stock -> rb=stock urc=0. */
     reset_fs();
     g_boot_di = 1;
     g_bind_verify_fileid = 0;
@@ -1629,9 +1555,93 @@ int main(void) {
     assert(g_bind_calls == 1 && g_unmount_calls == 2 && !g_bind_mounted);
     assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
     assert(g_unmount_flags_history[1] == (MNT_NOFOLLOW | MNT_FORCE));
-    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
-    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
-    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock urc=0");
+
+    /* 8e. Persistent EBUSY on BOTH MNT_NOFOLLOW and MNT_FORCE -> MUST report rb=unmount_failed urc=16 (NEVER rb=stock). */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_unmount_rc = EBUSY;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 2 && g_bind_mounted);
+    assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
+    assert(g_unmount_flags_history[1] == (MNT_NOFOLLOW | MNT_FORCE));
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=unmount_failed urc=16");
+
+    /* 8f. Non-EBUSY unmount error (EIO / EPERM) -> 1 attempt only (no MNT_FORCE retry), rb=unmount_failed urc=<err>. */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_unmount_rc = EIO;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && g_bind_mounted);
+    assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=unmount_failed urc=5");
+
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_unmount_rc = EPERM;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && g_bind_mounted);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=unmount_failed urc=1");
+
+    /* 8g. Unmount returns 0, but post-unmount stock verification FAILS -> MUST report rb=stock_verify_failed (NEVER rb=stock). */
+    /* 8g-1. Mount point still reports bindfs after unmount -> EPERM */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_unmount_restores_stock = false;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock_verify_failed urc=1");
+
+    /* 8g-2. Stock MenuBarAgent binary missing after unmount -> ENOENT */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_stock_after_unmount_present = false;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock_verify_failed urc=2");
+
+    /* 8g-3. Stock MenuBarAgent binary non-executable / zero-size / wrong mount -> EPERM */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_stock_after_unmount_mode = 0644;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock_verify_failed urc=1");
+
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_stock_after_unmount_size = 0;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock_verify_failed urc=1");
+
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_stock_after_unmount_exe_mnt = &g_data_mnt;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=stock_verify_failed urc=1");
+
+    /* 8h. copyout failure during rollback unmount -> 0 unmount syscalls, rb=unmount_failed urc=14 (EFAULT). */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_copyout_rc = EFAULT;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 0 && g_bind_mounted && g_live_refs == 0);
+    check_sysctl("GK3DI on=1 stage=3 rc=1 rb=unmount_failed urc=14");
 
     puts("PASS dynamic_island_overlay_c_host (ASan/UBSan)");
     return 0;
