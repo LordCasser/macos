@@ -4,6 +4,7 @@
 #include "GaokunWifiMsi.h"
 #include "GaokunPowerPolicy.h"
 extern "C" void gaokun_wifi_power_ready(void);
+extern "C" void gaokun_wifi_ps_sync_property(void);
 extern "C" void nw_wifi_rx_state(char *, int);
 extern "C" int gaokun_ath_file(const char *, const uint8_t **, size_t *);
 extern "C" bool gaokun_ath_healthy(void);
