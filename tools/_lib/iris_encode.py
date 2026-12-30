@@ -97,6 +97,7 @@ def picture(out: Path, *, live=False) -> list[Path]:
     body += dec.function(dec.linux("iris_hfi_gen1_command.c"), "iris_hfi_gen1_session_drain")
     if live:
         body += dec.function(dec.linux("iris_ctrls.c"),"iris_h264_level_hfi")
+        body += dec.function(dec.linux("iris_ctrls.c"),"iris_hevc_level_hfi")
         venus = iris.source("gaokun3/linux","drivers/media/platform/qcom/venus/hfi_helper.h").decode()
         idr, = re.findall(r"^#define\s+HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD\s+(0x\w+)", venus, re.M)
         if int(idr,0)!=0x2006002:

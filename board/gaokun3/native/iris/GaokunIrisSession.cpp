@@ -23,7 +23,7 @@ bool valid(const Session *s) {
     return s && s->ops && s->ops->send && s->ops->allocate && s->ops->release &&
            s->ops->wait && s->ops->signal && s->session_id &&
 #ifdef GK3_IRIS_AVC
-           (!s->encoder || s->codec==QcomIrisCodecH264) &&
+           (!s->encoder || s->codec==QcomIrisCodecH264 || s->codec==QcomIrisCodecHevc) &&
 #else
            !s->encoder &&
 #endif
@@ -399,6 +399,7 @@ extern "C" int qcom_iris_session_open(Session *s) {
     if (s->encoder) {
         inst.domain=H264_ENCODER;
         s->caps[QcomIrisCapProfileH264].value=4;
+        s->caps[QcomIrisCapProfileHevc].value=0;
         s->caps[QcomIrisCapBitrate].value=4000000;
         s->caps[QcomIrisCapGopSize].value=30;
         s->caps[QcomIrisCapFrameRcEnable].value=1;

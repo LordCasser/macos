@@ -14,7 +14,7 @@ typedef struct {
     pthread_mutex_t lock;
     unsigned count,frames,bad,keys,firstKey,forceKey,force;
     size_t total;
-    BOOL described;
+    BOOL described,hevc;
 } Stats;
 
 static void counters(void) {
@@ -38,18 +38,21 @@ static bool sample(Stats *s,CMSampleBufferRef sb,unsigned index) {
     if(index!=s->frames || index>=s->count || !CMSampleBufferDataIsReady(sb) ||
         CMSampleBufferGetNumSamples(sb)!=1 || CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sb),CMTimeMake(index,30)))return false;
     CMFormatDescriptionRef d=CMSampleBufferGetFormatDescription(sb);
-    if(!d || CMFormatDescriptionGetMediaSubType(d)!=kCMVideoCodecType_H264)return false;
+    if(!d || CMFormatDescriptionGetMediaSubType(d)!=(s->hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264))return false;
     bool key=false;
     CFArrayRef at=CMSampleBufferGetSampleAttachmentsArray(sb,false);
     if(at && CFArrayGetCount(at))key=!CFDictionaryContainsKey(CFArrayGetValueAtIndex(at,0),kCMSampleAttachmentKey_NotSync);
     size_t sets=0,len=0;
     const uint8_t *bytes=NULL;
     int nlen=0;
-    if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(d,0,&bytes,&len,&sets,&nlen) ||
-       nlen<1||nlen>4||sets<2||sets>32)return false;
+    const unsigned minimum=s->hevc?3:2;
+    OSStatus (*parameter)(CMVideoFormatDescriptionRef,size_t,const uint8_t **,size_t *,size_t *,int *) =
+        s->hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+    if(parameter(d,0,&bytes,&len,&sets,&nlen) ||
+       nlen<1||nlen>4||sets<minimum||sets>32)return false;
     if(!s->described || key) {
         for(size_t j=0;j<sets;j++){
-            if(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(d,j,&bytes,&len,NULL,NULL) ||
+            if(parameter(d,j,&bytes,&len,NULL,NULL) ||
                !nal(s,bytes,len))return false;
         }
         s->described=YES;
@@ -66,9 +69,16 @@ static bool sample(Stats *s,CMSampleBufferRef sb,unsigned index) {
         unsigned k=0;
         for(int j=0;j<nlen;j++)k=(k<<8)|p[pos++];
         if(k>n-pos || !nal(s,p+pos,k)){ok=false;break;}
-        unsigned type=p[pos]&31;
-        if(type==1 || type==5) picture=true;
-        if(type==5)idr=true;
+        if(s->hevc){
+            if(k<2){ok=false;break;}
+            unsigned type=(p[pos]>>1)&63;
+            if(type<32) picture=true;
+            if(type==19 || type==20) idr=true;
+        }else{
+            unsigned type=p[pos]&31;
+            if(type==1 || type==5) picture=true;
+            if(type==5)idr=true;
+        }
         pos+=k;
     }
     free(p);
@@ -88,12 +98,16 @@ static OSStatus prop(VTCompressionSessionRef s,CFStringRef k,id v){
     return VTSessionSetProperty(s,k,(__bridge CFTypeRef)v);
 }
 int main(int argc,char **argv){@autoreleasepool{
+    const bool hevc=argc>1 && !strcmp(argv[1],"hevc");
+    if(hevc){++argv;--argc;}
     if(argc<4 || argc>6)return 2;
+    if(argc>4 && strcmp(argv[4],"full") && strcmp(argv[4],"video"))return 2;
     const int w=atoi(argv[1]),h=atoi(argv[2]),count=atoi(argv[3]);
     if(w<128 || w>4096 || h<128 || h>4096 || (w|h)&1 || count<1 || count>900)return 2;
     const bool full=argc>4 && !strcmp(argv[4],"full");
     const int forced=argc>5 ? atoi(argv[5]):-1;
-    Stats state={.lock=PTHREAD_MUTEX_INITIALIZER,.count=(unsigned)count,.force=(unsigned)forced};
+    if(argc>5 && (forced<0 || forced>=count))return 2;
+    Stats state={.hevc=hevc,.lock=PTHREAD_MUTEX_INITIALIZER,.count=(unsigned)count,.force=(unsigned)forced};
     OSType fmt=full?kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSDictionary *spec=@{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
     NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(fmt),
@@ -101,9 +115,9 @@ int main(int argc,char **argv){@autoreleasepool{
         (__bridge NSString *)kCVPixelBufferWidthKey:@(w),(__bridge NSString *)kCVPixelBufferHeightKey:@(h)};
     VTCompressionSessionRef vt=NULL;
     counters();
-    OSStatus rc=VTCompressionSessionCreate(NULL,w,h,kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,
+    OSStatus rc=VTCompressionSessionCreate(NULL,w,h,hevc?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264,(__bridge CFDictionaryRef)spec,
         (__bridge CFDictionaryRef)attrs,NULL,output,&state,&vt);
-    fprintf(stderr,"create=%d %dx%d n=%d\n",(int)rc,w,h,count);
+    fprintf(stderr,"create=%d %dx%d n=%d codec=%s range=%s\n",(int)rc,w,h,count,hevc?"hevc":"h264",full?"pc":"tv");
     if(rc || !vt)return 3;
     fprintf(stderr,"rt=%d reorder=%d gop=%d fps=%d bitrate=%d\n",
         (int)prop(vt,kVTCompressionPropertyKey_RealTime,@YES),

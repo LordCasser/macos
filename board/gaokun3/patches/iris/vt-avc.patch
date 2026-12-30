@@ -8,18 +8,21 @@
  #include "QcomIrisSession.h"
  }
 
-@@ -341,6 +342,10 @@
+@@ -341,6 +342,13 @@
      qcom_iris_session_init(&m->iris, &m->ops, &core->header_id, &core->packet_id, qcom_iris_core_session_id(core), false, m->codec,
                             core->num_vpp_pipe);
  #endif
-+    // Reserve the single AVC encoder at session setup, even when
-+    // STREAMON waits for the first surface's quantization range.
-+    if (m->encoder)
-+        for (const auto *peer:core->sessions) if (peer && peer->encoder) return Ebusy;
++    // Admission under the core lock. An encoder does not own an ARP
++    // slot until it starts streaming and the quantization range is known.
++    if (m->encoder) {
++        unsigned encoders=0;
++        for (const auto *peer:core->sessions) if (peer && peer->encoder) ++encoders;
++        if (encoders>=gk_enc_slots) return Ebusy;
++    }
      if (qcom_iris_core_add_session(core, &m->iris)) return Ebusy;
      m->added = true;
      if (qcom_iris_session_open(&m->iris)) return Eio;
-@@ -382,8 +387,8 @@
+@@ -382,8 +390,8 @@
          .bitrate_mode = uint32_t(m->iris.caps[QcomIrisCapBitrateMode].value),
          .frame_rc = uint32_t(m->iris.caps[QcomIrisCapFrameRcEnable].value),
      };
@@ -30,15 +33,7 @@
  }
  int encSetFormat(Media *m, V4l2Format *f) {
      if (f->width < MinWidth || f->height < MinHeight || f->width > MaxWidth || f->height > MaxHeight) return Einval;
-@@ -392,7 +397,6 @@
-         if (m->outputOn || m->inputOn) return Ebusy;
-         enum qcom_iris_codec codec;
-         if (f->pixelformat == FourccH264) codec = QcomIrisCodecH264;
--        else if (f->pixelformat == FourccHevc) codec = QcomIrisCodecHevc;
-         else return Einval;
-         if (m->opened && m->codec != codec) return Ebusy;
-         const uint32_t minStride = alignUp(f->width, 128);
-@@ -420,6 +424,7 @@
+@@ -420,6 +428,7 @@
          if (m->inputOn) return Ebusy;
          if (f->pixelformat != FourccNv12) return Einval;
          const uint32_t minStride = alignUp(f->width, 128);
@@ -46,7 +41,7 @@
          const uint32_t stride = f->planes[0].bytesperline > minStride ? alignUp(f->planes[0].bytesperline, 128) : minStride;
          const uint32_t scanline = alignUp(f->height, 32);
          const uint8_t quant = (f->quantization == QuantizationFullRange || f->quantization == QuantizationLimRange)
-@@ -602,7 +607,7 @@
+@@ -602,7 +611,7 @@
      if (!num || !den) return Einval;
      uint32_t fps = (den + num / 2) / num;
      if (!fps) fps = 1;
@@ -83,7 +78,16 @@
          failed(41, status);
      }
      trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
-@@ -523,7 +526,8 @@
+@@ -514,6 +517,8 @@
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+         bool forceKey;
+         bool releaseAfterFeed;
++        bool waitForSlot;
++        uint64_t encodeRequest;
+ #endif
+     } frames[64];
+     unsigned frameHead = 0, frameTail = 0;
+@@ -523,7 +528,8 @@
      bool describedToGuest = false;
  #ifdef QCOM_IRIS_ENABLE_ENCODER
      uint32_t encStride = 0, encScanline = 0;
@@ -93,7 +97,7 @@
      uint32_t encFinishType = cc("ecfr");
      int32_t encProfile = -1, encLevel = -1, encAllowBFrames = 0, encFullRange = -1;
  #endif
-@@ -1850,9 +1854,15 @@
+@@ -1850,9 +1856,15 @@
      return false;
  }
 
@@ -111,7 +115,7 @@
  }
 
  void applyEncoderControls(Session *s) {
-@@ -1867,7 +1877,7 @@
+@@ -1867,7 +1879,7 @@
      if (s->encLevel >= 0) setEncoderCtrl(s, hevcSession(s) ? CidHevcLevel : CidH264Level, uint32_t(s->encLevel));
      setEncoderCtrl(s, CidBFrames, 0);   // emitEncoded() emits invalid DTS (no frame reordering)
      if (s->encBitrate) setEncoderCtrl(s, CidBitrate, s->encBitrate);
@@ -120,7 +124,7 @@
  }
 
  void setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {
-@@ -1878,13 +1888,17 @@
+@@ -1878,13 +1890,17 @@
      if (!param(m, n, cc(",val"), val)) return;
      int64_t iv = 0;
      if (!strcmp(name, "AverageBitRate") && plistInt(val.value, val.size, iv) && iv > 0) {
@@ -142,7 +146,38 @@
      } else if (!strcmp(name, "AllowFrameReordering") && plistInt(val.value, val.size, iv)) {
          // emitEncoded() always sends invalid DTS (no reordering); force B-frames off even when requested.
          (void)iv;
-@@ -2193,13 +2207,6 @@
+@@ -2182,6 +2198,30 @@
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+ void retireFrame(Session *s, Session::Frame *f);
+ #endif
++// efrm arrives through a serialized externalMethod. Never sleep there:
++// a worker may need the same transport to receive the Eemt reply. Once
++// there is a backlog, return one credit as the worker takes the frame.
++void answerEncodeFrame(Client *c,const uint8_t *uuid,uint64_t request,int error) {
++    uint8_t buffer[128];
++    Writer w(buffer,sizeof buffer);
++    w.header(cc("efrm"),FlagReply,uuid,request);
++    w.s32(cc(",err"),error);
++    w.u32(cc(",inf"),1);
++    sendToGuest(c,w,buffer);
++}
++
++// Called outside the session lock, once for each discarded pending frame.
++void discardEncodeFrame(Session *s,const Session::Frame &f) {
++    if (!f.fed && f.releaseAfterFeed) {
++        IOLockLock(s->surfaceLock);
++        releaseSurface(s->surfaces,f.view.id);
++        IOLockUnlock(s->surfaceLock);
++    }
++    if (!f.fed && f.waitForSlot)
++        answerEncodeFrame(s->client,s->uuid,f.encodeRequest,-12911);
++    else emitEncoded(s,f,nullptr,0,false,-12911);
++}
++
+ // The oldest frame not yet fed, into a free OUTPUT buffer as tightly packed NV12 (the lock held, released for the copy).
+ bool feedFrame(Session *s) {
+     unsigned index = OutputBuffers;
+@@ -2193,13 +2233,6 @@
      if (!f) return false;
  #ifdef QCOM_IRIS_ENABLE_ENCODER
      const bool validFmt = (f->view.format == cc("420v") || f->view.format == cc("420f"));
@@ -156,7 +191,16 @@
      const Session::Frame frameCopy = *f;
  #endif
      f->fed = true;
-@@ -2224,7 +2231,7 @@
+@@ -2211,6 +2244,8 @@
+     const bool releaseAfterFeed = f->releaseAfterFeed;
+ #endif
+     IOLockUnlock(s->lock);
++    if (frameCopy.waitForSlot)
++        answerEncodeFrame(s->client,s->uuid,frameCopy.encodeRequest,0);
+     Mapped &out = s->output[index];
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+     const uint32_t w = s->width, h = s->height;
+@@ -2224,7 +2259,7 @@
          if (rows > 1 && bpr > (view.size - w) / (rows - 1)) return false;
          return offset <= view.size - (uint64_t(rows - 1) * bpr + w);
      };
@@ -165,7 +209,7 @@
                            planeFits(view.plane[0].offset, view.plane[0].bytesPerRow, yRows) &&
                            planeFits(view.plane[1].offset, view.plane[1].bytesPerRow, uvInRows);
      bool copied = false;
-@@ -2255,42 +2262,15 @@
+@@ -2255,42 +2290,15 @@
          releaseSurface(s->surfaces, view.id);
          IOLockUnlock(s->surfaceLock);
      }
@@ -212,7 +256,7 @@
  #else
      const uint32_t w = s->width, h = s->height, need = w * h * 3 / 2;
      IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-@@ -2313,7 +2293,13 @@
+@@ -2313,7 +2321,13 @@
      b.plane.bytesused = need;
      const int r = queueBuffer(s, b, out);
      IOLockLock(s->lock);
@@ -227,7 +271,7 @@
      return true;
  }
 
-@@ -2332,10 +2318,12 @@
+@@ -2332,10 +2346,12 @@
  }
 
  // A coded CAPTURE buffer: its parameter sets kept, its picture handed over.
@@ -242,7 +286,7 @@
      const uint32_t avccCap = bytesused + bytesused / 3 + 64;
      const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
      uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(avccCap));
-@@ -2343,7 +2331,7 @@
+@@ -2343,7 +2359,7 @@
      const uint8_t *p = s->capture[index].bytes, *end = p + bytesused;
      uint8_t *avcc = static_cast<uint8_t *>(IOMalloc(bytesused + 64));
  #endif
@@ -251,7 +295,7 @@
      uint32_t avccSize = 0;
      bool picture = false, key = flags & BufFlagKeyframe;
      const bool hevc = hevcSession(s);
-@@ -2376,7 +2364,10 @@
+@@ -2376,7 +2392,10 @@
          const bool vcl = hevc ? type < 32 : (type >= 1 && type <= 5);
          if (vcl) { picture = true; if (hevc ? (type >= 16 && type <= 21) : type == 5) key = true; }
  #ifdef QCOM_IRIS_ENABLE_ENCODER
@@ -263,7 +307,7 @@
  #endif
          const uint8_t length[4] = {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
          memcpy(avcc + avccSize, length, 4);
-@@ -2397,6 +2388,7 @@
+@@ -2397,6 +2416,7 @@
  #else
      IOFree(avcc, bytesused + 64);
  #endif
@@ -271,7 +315,16 @@
  }
 
  int encoderCommand(Session *s, uint32_t command) {
-@@ -2438,7 +2430,7 @@
+@@ -2425,7 +2445,7 @@
+         ++s->frameTail;
+         if (f.frame == INT64_MIN) continue;
+         IOLockUnlock(s->lock);
+-        emitEncoded(s, f, nullptr, 0, false, -12911);
++        discardEncodeFrame(s,f);
+         IOLockLock(s->lock);
+     }
+     Header h;
+@@ -2438,7 +2458,7 @@
      h.request = s->finishRequest;
      s->finishWanted = false;
      IOLockUnlock(s->lock);
@@ -280,7 +333,7 @@
      IOLockLock(s->lock);
  }
 
-@@ -2451,6 +2443,31 @@
+@@ -2451,6 +2471,26 @@
          const int r = encoderCommand(s, EncCmdStart);
          if (r) failed(88, r);
      }
@@ -300,19 +353,14 @@
 +        const Session::Frame f=s->frames[s->frameTail++ % 64];
 +        if (f.frame==INT64_MIN) continue;
 +        IOLockUnlock(s->lock);
-+        if (!f.fed && f.releaseAfterFeed) {
-+            IOLockLock(s->surfaceLock);
-+            releaseSurface(s->surfaces,f.view.id);
-+            IOLockUnlock(s->surfaceLock);
-+        }
-+        emitEncoded(s,f,nullptr,0,false,-12911);
++        discardEncodeFrame(s,f);
 +        IOLockLock(s->lock);
 +    }
 +    IOLockUnlock(s->lock);
  }
 
  void encoderWorkerMain(void *argument, wait_result_t) {
-@@ -2467,6 +2484,7 @@
+@@ -2467,6 +2507,7 @@
          }
          if (s->stopping) break;
          const Event e = s->events[s->eventTail++ % 64];
@@ -320,7 +368,7 @@
          IOLockUnlock(s->lock);
          if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
              IOLockLock(s->lock);
-@@ -2474,13 +2492,17 @@
+@@ -2474,13 +2515,17 @@
              IOLockUnlock(s->lock);
          } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
              s->capture[e.index].queued = false;
@@ -340,12 +388,12 @@
          }
      }
      s->workerRunning = false;
-@@ -2517,11 +2539,12 @@
+@@ -2517,11 +2562,12 @@
 
  // esta: the encoder's iris media session, both queues streaming.
  int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
 -    if (!VtEncoder) return -12906;
-+    if (!VtEncoder || !s->encoder || s->codec!=cc("avc1") || !QcomIrisDeviceReady()) return -12906;
++    if (!VtEncoder || !s->encoder || (s->codec!=cc("avc1") && !hevcSession(s)) || !QcomIrisDeviceReady()) return -12906;
      Param size;
      if (!param(m, n, cc(",vdi"), size) || size.size < 8) return -12902;
      const uint32_t width = be32(size.value), height = be32(size.value + 4);
@@ -355,7 +403,7 @@
      teardown(s);
      s->width = width;
      s->height = height;
-@@ -2588,15 +2611,8 @@
+@@ -2588,15 +2634,8 @@
          if (!mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return refuse(-12904);
          requeueCapture(s, i);
      }
@@ -373,11 +421,14 @@
      s->workerRunning = true;
      if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
  #else
-@@ -2631,11 +2647,15 @@
+@@ -2630,12 +2669,17 @@
+ }
 
  // efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
- int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+-int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
 -    if (!VtEncoder) return -12903;
++int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces,
++                     unsigned surfaceCount,uint64_t request,bool &deferred) {
 +    if (!VtEncoder || !s->encoder) return -12903;
      int64_t frame = 0;
      Param pts, duration, uuid;
@@ -391,7 +442,7 @@
      SurfaceView view;
      bool surface = false;
  #ifdef QCOM_IRIS_ENABLE_ENCODER
-@@ -2654,12 +2674,21 @@
+@@ -2654,12 +2698,21 @@
      }
      if (!surface) {
          if (!s->surfaces) s->surfaces = openSurfaceClient(s->client->task);
@@ -417,7 +468,16 @@
          if (surface) {
              if (view.format != cc("420v") && view.format != cc("420f")) {
                  releaseSurface(s->surfaces, view.id);
-@@ -2691,16 +2720,59 @@
+@@ -2675,7 +2728,7 @@
+                     bool busy = false;
+                     for (unsigned fi = s->frameTail; fi != s->frameHead; ++fi) {
+                         const Session::Frame &qf = s->frames[fi % 64];
+-                        if (qf.frame != INT64_MIN && !qf.fed && qf.view.id == s->known[victim].id) { busy = true; break; }
++                        if (qf.frame != INT64_MIN && qf.view.id == s->known[victim].id) { busy = true; break; }
+                     }
+                     if (!busy) break;
+                 }
+@@ -2691,16 +2744,59 @@
          }
      }
      IOLockUnlock(s->surfaceLock);
@@ -480,7 +540,19 @@
          IOLockUnlock(s->lock);
          if (releaseAfterFeed) {
              IOLockLock(s->surfaceLock);
-@@ -2732,7 +2804,7 @@
+@@ -2720,6 +2816,11 @@
+     f.fed = false;
+     f.forceKey = forceKey;
+     f.releaseAfterFeed = releaseAfterFeed;
++    // Keep the normal low-latency path immediate. The 64-entry ring is
++    // the hard cap for misbehaving clients and concurrent guest callers.
++    f.encodeRequest=request;
++    f.waitForSlot=deferred=(s->frameHead-s->frameTail>8);
++    if (deferred) gk_avc_add(GkEncThrottled,1);
+     IOLockUnlock(s->lock);
+ #else
+     IOLockLock(s->surfaceLock);
+@@ -2732,7 +2833,7 @@
          if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
      }
      IOLockUnlock(s->surfaceLock);
@@ -489,9 +561,28 @@
      IOLockLock(s->lock);
      if (s->frameHead - s->frameTail >= 64) { IOLockUnlock(s->lock); failed(98, 0); return -12911; }
      Session::Frame &f = s->frames[s->frameHead++ % 64];
-@@ -2832,13 +2904,23 @@
+@@ -2815,6 +2916,15 @@
+     s->minStepUs = INT64_MAX;
+     s->steps = 0;
+     s->skipLogged = false;
++    // An invalidation may race an unanswered submission. The worker
++    // has joined, so only return those requests, never wait for Eemt.
++    if (s->encoder) {
++        while (s->frameTail!=s->frameHead) {
++            const auto &f=s->frames[s->frameTail++ % 64];
++            if (f.frame!=INT64_MIN && f.waitForSlot && !f.fed)
++                answerEncodeFrame(s->client,s->uuid,f.encodeRequest,-12911);
++        }
++    }
+     s->frameHead = s->frameTail = 0;
+     s->finishWanted = s->draining = false;
+     if (s->surfaces) {
+@@ -2830,15 +2940,26 @@
+ // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
+ // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
  // or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
- void supportedProperties(Client *c, const Header &h) {
+-void supportedProperties(Client *c, const Header &h) {
++void supportedProperties(Client *c, const Header &h, const Session *session) {
      Plist *p = new Plist();
 -    uint8_t buffer[384];
 +    uint8_t buffer[1024];
@@ -511,27 +602,37 @@
 +                       p->string("MaxKeyFrameIntervalDuration"),p->string("ProfileLevel")};
 +    const int nprop=p->dict(typeKeys,numeric,2);
 +    const int profiles[]={p->string("H264_Baseline_AutoLevel"),p->string("H264_Main_AutoLevel"),p->string("H264_High_AutoLevel")};
++    const int mainProfile[]={p->string("HEVC_Main_AutoLevel")};
 +    const int enumKeys[]={typeKeys[0],typeKeys[1],p->string("SupportedValueList")};
-+    const int enumValues[]={p->string("Enumeration"),rw,p->array(profiles,3)};
++    const int enumValues[]={p->string("Enumeration"),rw,(session && hevcSession(session))?p->array(mainProfile,1):p->array(profiles,3)};
 +    const int values[]={p->dict(typeKeys,hw,2),nprop,nprop,nprop,p->dict(typeKeys,boolean,2),nprop,p->dict(enumKeys,enumValues,3)};
 +    const int supported=p->dict(names,values,encoding?7:1);
      Writer w(buffer, sizeof buffer);
      w.header(h.type, FlagReply, h.uuid, h.request);
      w.s32(cc(",err"), 0);
-@@ -2897,14 +2979,14 @@
-             {cc("hvc1"), "HEVC", "com.unixnu.videoencoder.iris.hevc", "UniXNU Video Encoder - HEVC (iris)"},
-         };
-         int entries[2] = {};
--        for (int i = 0; VtEncoder && i < 2; ++i) {
-+        for (int i = 0; VtEncoder && i < 1; ++i) {
-             const int keys[5] = {p->string("VTCodecType"), p->string("VTCodecName"), p->string("CMClassImplementationName"),
-                                  p->string("VTRating"), p->string("CMClassImplementationID")};
-             const int values[5] = {p->integer(codecs[i].type), p->string(codecs[i].name), p->string(codecs[i].description),
-                                    p->integer(400), p->string(codecs[i].id)};
-             entries[i] = p->dict(keys, values, 5);
-         }
--        const int list = p->array(entries, VtEncoder && encoderDevice() != ~0u ? 2 : 0);
-+        const int list = p->array(entries, VtEncoder && encoderDevice() != ~0u ? 1 : 0);
-         Writer w(buffer, 4096);
-         w.header(h.type, FlagReply, h.uuid, h.request);
-         w.plist(cc(",enc"), *p, list);
+@@ -3669,13 +3790,9 @@
+ #endif
+     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
+     case cc("efrm"): {
+-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
+-        uint8_t buffer[128];
+-        Writer w(buffer, sizeof buffer);
+-        w.header(h.type, FlagReply, h.uuid, h.request);
+-        w.s32(cc(",err"), error);
+-        w.u32(cc(",inf"), 1);
+-        sendToGuest(c, w, buffer);
++        bool deferred=false;
++        const int error=s ? queueEncodeFrame(s,m,n,surfaces,surfaceCount,h.request,deferred) : -12903;
++        if (!deferred) answerEncodeFrame(c,h.uuid,h.request,error);
+         break;
+     }
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+@@ -3733,7 +3850,7 @@
+         break;
+     }
+     case cc("dsup"): case cc("esup"):
+-        supportedProperties(c, h);
++        supportedProperties(c, h, s);
+         break;
+     case cc("dcop"): case cc("ecop"): {
+         // Properties the session asks of the codec. The one it has is that it runs on hardware; anything else (an HEVC encoder

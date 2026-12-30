@@ -587,11 +587,11 @@ extern "C" int gaokun_avc_info_read(char *out,size_t cap) {
     if (!out || !cap) return 0;
     auto v=[](unsigned x){return __atomic_load_n(gk_avc_stats+x,__ATOMIC_RELAXED);};
     int n=snprintf(out,cap,"GK3AVC up=%u sessions=%u/%u submitted=%u in=%u headers=%u pic=%u "
-        "bytes=%u drains=%u errors=%u arp=%u dbg=%u lookup=%x make=%x port=%x planes=%u fmt=%x flushrestarts=%u keys=%u/%u/%u",
+        "bytes=%u drains=%u errors=%u arp=%u dbg=%u lookup=%x make=%x port=%x planes=%u fmt=%x flushrestarts=%u keys=%u/%u/%u avc=%u hevc=%u deferred=%u",
         unsigned(QcomIrisDeviceReady()),v(GkAvcOpened),v(GkAvcClosed),v(GkAvcSubmitted),
         v(GkAvcConsumed),v(GkAvcHeader),v(GkAvcCoded),v(GkAvcBytes),v(GkAvcDrains),
         v(GkAvcErrors),v(GkAvcSlots),v(GkAvcDebug),v(GkAvcLookup),v(GkAvcCreate),v(GkAvcPort),v(GkAvcPlanes),v(GkAvcFmt),__atomic_load_n(&owner.flushRestarts,__ATOMIC_RELAXED),
-        v(GkAvcOptions),v(GkAvcForced),v(GkAvcSync));
+        v(GkAvcOptions),v(GkAvcForced),v(GkAvcSync),v(GkEncH264),v(GkEncHevc),v(GkEncThrottled));
     return n>0 && size_t(n)<cap ? n+1 : 0;
 }
 #endif

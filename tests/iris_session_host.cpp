@@ -42,6 +42,7 @@ struct Fixture {
         switch (cmd[1]) {
         case HFI_CMD_SYS_SESSION_INIT:
             assert(cmd[3]==(f.s.encoder ? 1u : 2u));
+            if (f.s.encoder) assert(cmd[4]==(f.s.codec==QcomIrisCodecHevc?HFI_VIDEO_CODEC_HEVC:HFI_VIDEO_CODEC_H264));
             f.ack=HFI_MSG_SYS_SESSION_INIT;break;
         case HFI_CMD_SESSION_LOAD_RESOURCES:f.ack=HFI_MSG_SESSION_LOAD_RESOURCES;break;
         case HFI_CMD_SESSION_START:f.ack=HFI_MSG_SESSION_START;break;
@@ -159,10 +160,21 @@ static Fixture fixture;
 #ifdef GK3_IRIS_AVC
 #include "GaokunAvcLive.h"
 static void avcTest() {
+    gaokun::video::EncoderSlots pool{};
+    uint32_t address=0;
+    assert(!pool.take(0,address));
+    for (unsigned j=0;j<gk_enc_slots;j++) {
+        assert(pool.take(100+j,address) && address==gk_enc_base+j*gk_enc_stride);
+        assert(!pool.take(100+j,address));
+    }
+    assert(!pool.take(200,address) && !pool.drop(200));
+    assert(pool.drop(103) && !pool.drop(103));
+    assert(pool.take(200,address) && address==gk_enc_base+3*gk_enc_stride);
+    for (const auto codec:{QcomIrisCodecH264,QcomIrisCodecHevc})
     for (unsigned w:{512u,1280u,1920u,2560u,1600u}) {
         Fixture f;
         const unsigned height=w==1280?720:w==1920?1080:w==2560?1600:w==1600?2560:256;
-        f.init();
+        f.init(codec);
         auto *s=&f.s;
         s->encoder=true;
         assert(!qcom_iris_session_open(s));
@@ -202,9 +214,9 @@ static void avcTest() {
         assert(!qcom_iris_session_close(s) && f.free==f.count && !gk_avc_stats[GkAvcSlots]);
     }
     Fixture bad;
-    bad.init(QcomIrisCodecHevc);bad.s.encoder=true;
+    bad.init(QcomIrisCodecVp9);bad.s.encoder=true;
     assert(qcom_iris_session_open(&bad.s)<0);
-    puts("PASS Gen1 AVC session, format, queue, drain, stop, ARP and HEVC refusal");
+    puts("PASS Gen1 AVC session, format, queue, drain, stop, ARP and HEVC Main, eight distinct ARP slots and VP9 refusal");
 }
 #endif
 int main() {

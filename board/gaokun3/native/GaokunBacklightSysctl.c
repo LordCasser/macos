@@ -221,12 +221,12 @@ extern int gaokun_avc_info_read(char *,size_t);
 static int gaokun_avc_info_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     if (req->newptr) return EPERM;
-    char text[320];
+    char text[512];
     const int n=gaokun_avc_info_read(text,sizeof(text));
     return gaokun_snapshot_out(req,text,sizeof(text),n);
 }
 SYSCTL_PROC(_kern, OID_AUTO, gaokun_avc_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, gaokun_avc_info_sysctl, "A", "Aggregate AVC encoder counts, no user data");
+            NULL, 0, gaokun_avc_info_sysctl, "A", "Aggregate H.264/HEVC encoder counts, no user data");
 #endif
 extern int gaokun_vt_info_read(char *,size_t);
 static int gaokun_vt_info_sysctl SYSCTL_HANDLER_ARGS {

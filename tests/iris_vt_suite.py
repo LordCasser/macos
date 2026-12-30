@@ -112,14 +112,18 @@ def encoder_guest(client, upstream):
     """Replay the real QcomIris guest writer over the Gen1 mock rings."""
     start=upstream.index("static void testVtEncode(")
     body=upstream[start:upstream.index("    /* Check firmware got aligned stride",start)]
-    body=body.replace("gNextLargeEnc = false;","").replace("CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>(\"com.unixnu.videoencoder.iris.hevc", "CHECK(!containsBytes(raw, reinterpret_cast<const uint8_t *>(\"com.unixnu.videoencoder.iris.hevc")
+    body=body.replace("gNextLargeEnc = false;","")
     body=body.replace("uint32_t finishFourcc)","uint32_t finishFourcc, bool full)")
     body+=upstream[upstream.index("    /* Create initial NV12 source surface",start):upstream.index("    /* Frame 1: IDR",start)].replace(
         'isHevc ? cc("420f")', 'full ? cc("420f")').replace('cc(",prp")','cc(",fpr")')
     body=edit(body,'prp.string("ForceKeyFrame")',
               'prp.string(full?"ForceKeyFrame":"EncoderForceKeyframe")')
     body+="""
-    if (testFault==5) {
+    if (testFault==6) {
+        for (int fid=1;fid<=90;fid++) sendEfrm(fid,500,false);
+        g.waitCondition([&]{return g.eemtCount>=90;});
+        CHECK(!g.lastEemtErr && g.efdsCount==1 && g.eemtCount==90);
+    } else if (testFault==5) {
         sendEfrm(1,500,false);
         g.waitCondition([&]{ return g.eemtCount>=1; });
         CHECK(g.lastEemtErr==-12911 && testFailure && g.lastEemtSbuf.empty());
@@ -141,7 +145,7 @@ def encoder_guest(client, upstream):
     IOLockLock(&gDeviceLock);
     CHECK(gFwSessions.size()==1);
     const auto &fw=gFwSessions.begin()->second;
-    CHECK(fw.encoder && fw.sawGop==60 && fw.sawBitrate==8000000);
+    CHECK(fw.encoder && fw.sawGop==60 && fw.sawBitrate==(isHevc ? 12000000u : 8000000u));
     CHECK(fw.signalColorInfoCount==1 && fw.sawSignalColorInfo==unsigned(full));
     CHECK(fw.syncFrameRequests==1 && fw.encodedFrames==3);
     IOLockUnlock(&gDeviceLock);
@@ -154,6 +158,15 @@ def encoder_guest(client, upstream):
                           "if (it->second.requirePort) return id==500 ? kIOReturnBadArgument : kIOReturnNotPermitted;")
     return edit(client,"    CHECK(g.host!=nullptr);","""
     CHECK(g.host!=nullptr);
+    if (argc>1 && !strcmp(argv[1],"encode-pressure")) {
+        testFault=6;
+        testVtEncode(g,cc("hvc1"),512,256,cc("efin"),false);
+        vt_host_client_close(g.host);
+        CHECK(!vt_host_errors && gk_avc_stats[GkEncThrottled]>0 && gk_avc_stats[GkEncHevc]==90);
+        CHECK(gFwSessions.empty() && gIovaMap.empty() && !gk_avc_stats[GkAvcSlots]);
+        puts("PASS HEVC burst, delayed efrm replies, ring wrap, idle cleanup");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"encode-sync-fail")) {
         testFault=5;
         testVtEncode(g,cc("avc1"),1280,720,cc("efin"),false);
@@ -166,11 +179,14 @@ def encoder_guest(client, upstream):
     if (argc>1 && !strcmp(argv[1],"encode")) {
         testVtEncode(g,cc("avc1"),1280,720,cc("efin"),false);
         testVtEncode(g,cc("avc1"),512,256,cc("ecfr"),true);
+        testVtEncode(g,cc("hvc1"),1920,1080,cc("efin"),false);
+        testVtEncode(g,cc("hvc1"),1280,720,cc("ecfr"),true);
+        CHECK(gk_avc_stats[GkEncH264]==6 && gk_avc_stats[GkEncHevc]==6);
         vt_host_client_close(g.host);
-        CHECK(gk_avc_stats[GkAvcSubmitted]==6 && gk_avc_stats[GkAvcCoded]==6 && !gk_avc_stats[GkAvcSlots]);
-        CHECK(gk_avc_stats[GkAvcOptions]==2 && gk_avc_stats[GkAvcForced]==2 && gk_avc_stats[GkAvcSync]==2);
+        CHECK(gk_avc_stats[GkAvcSubmitted]==12 && gk_avc_stats[GkAvcCoded]==12 && !gk_avc_stats[GkAvcSlots]);
+        CHECK(gk_avc_stats[GkAvcOptions]==4 && gk_avc_stats[GkAvcForced]==4 && gk_avc_stats[GkAvcSync]==4);
         CHECK(!vt_host_errors && gFwSessions.empty() && gIovaMap.empty());
-        puts("PASS end-to-end simulated VT AVC, both ranges, force keyframe, opaque port and clean close");
+        puts("PASS end-to-end simulated VT AVC/HEVC, both ranges, force keyframe, opaque port and clean close");
         return 0;
     }""")
 
@@ -178,6 +194,13 @@ def encoder_guest(client, upstream):
 def run(work, *, tsan=False, avc=False):
     native = ROOT/"board/gaokun3/native"
     vt = iris_vt.stage(work,avc=avc)
+    if avc:
+        # Hold the simulated consumer until the first deferred frame,
+        # independent of OS scheduling. Exercise the actual reply path.
+        host=vt/"VtHost.cpp"
+        head="bool feedFrame(Session *s) {"
+        host.write_text(edit(host.read_text(),head,head+
+             "\n    if (testFault==6 && s->frameHead<9) return false;"))
     # Test the production vpcC parser in its own translation unit.
     with (vt/"VtHost.cpp").open("a") as out:
         out.write("""
@@ -286,7 +309,7 @@ struct PinnedDma {
             sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":
             if avc:
-                for case in ("encode","encode-sync-fail"):
+                for case in ("encode","encode-sync-fail","encode-pressure"):
                     sp.run([vt/name,case],check=True,timeout=45)
             for mode in ("avc-only","default","1","2","3","4"):
                 sp.run([vt/name,mode],check=True,timeout=45)

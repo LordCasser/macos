@@ -22,14 +22,19 @@ static void codedResponse(qcom_iris_session *s,FwSession &fw,uint64_t stamp,bool
             memcpy(out+used,start,4);used+=4;
             memcpy(out+used,bytes,n);used+=unsigned(n);
         };
-        if(!fw.encodedFrames) {
+        const bool hevc=s->codec==QcomIrisCodecHevc;
+        if(!fw.encodedFrames && hevc) {
+            add(kHevcVps,sizeof kHevcVps);add(kHevcSpsEpb,sizeof kHevcSpsEpb);add(kHevcPps,sizeof kHevcPps);
+        } else if(!fw.encodedFrames) {
             add(kH264Sps,sizeof(kH264Sps));add(kH264Pps,sizeof(kH264Pps));
         }
         if(fw.nextFrameKey) {
-            add(kH264Idr,sizeof(kH264Idr));msg.flags=0x20;
+            if (hevc) add(kHevcIdr,sizeof kHevcIdr); else add(kH264Idr,sizeof kH264Idr);
+            msg.flags=0x20;
             msg.picture_type=HFI_GEN1_PICTURE_IDR;
         } else {
-            add(kH264NonIdr,sizeof(kH264NonIdr));msg.picture_type=HFI_GEN1_PICTURE_P;
+            if (hevc) add(kHevcTrail,sizeof kHevcTrail); else add(kH264NonIdr,sizeof kH264NonIdr);
+            msg.picture_type=HFI_GEN1_PICTURE_P;
         }
         msg.filled_len=used;
         ++fw.encodedFrames;fw.nextFrameKey=false;
@@ -39,7 +44,7 @@ static void codedResponse(qcom_iris_session *s,FwSession &fw,uint64_t stamp,bool
 static void fwAvc(qcom_iris_session *s,FwSession &fw,const uint32_t *p,uint32_t n) {
     switch(p[1]){
     case HFI_CMD_SYS_SESSION_INIT:
-        CHECK(p[3]==HFI_SESSION_TYPE_ENC && p[4]==HFI_VIDEO_CODEC_H264);
+        CHECK(p[3]==HFI_SESSION_TYPE_ENC && p[4]==(s->codec==QcomIrisCodecHevc ? HFI_VIDEO_CODEC_HEVC : HFI_VIDEO_CODEC_H264));
         fw.encoder=true;fw.id=p[2];fw.codec=p[4];
         reply(s,HFI_MSG_SYS_SESSION_INIT);break;
     case HFI_CMD_SESSION_SET_PROPERTY:

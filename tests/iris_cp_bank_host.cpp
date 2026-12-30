@@ -169,5 +169,17 @@ int main(){
     assert(bad.build(tables,pt,payload));
     tables[1024+52]=tables[1024];
     assert(!bad.audit(false));
+    reset();
+    Report multi{};Bank bank8{io,multi};
+    assert(bank8.survey() && !bank8.build(tables,pt,payload,9));
+    assert(!bank8.build(tables,payload+bytes,payload,gk_enc_slots));
+    assert(bank8.build(tables,pt,payload,gk_enc_slots));
+    assert(bank8.start() && multi.leaves==416 && multi.seen==416 && bank8.finish());
+    for (unsigned j=0;j<gk_enc_slots;++j) {
+        auto *leaf=tables+1024+(gk_enc_stride/kPage)*j;
+        assert(leaf[0] && leaf[51] && !leaf[52] && !leaf[63]);
+    }
+    tables[1024+52]=tables[1024];assert(!bank8.audit(false));
+    puts("PASS CB15 pool with 8 guarded ARP slots and 416 audited leaves");
     puts("PASS CB15 aliases, 52-leaf physical walk, all write-ack failures and TLB timeout");
 }

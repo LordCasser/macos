@@ -42,10 +42,8 @@ def main() -> None:
                     help="build a separate 26C62 AKS development candidate without deploying it")
     ap.add_argument("--assertions", action="store_true",
                     help="keep XNU MACH_ASSERT, proc_ref_debug, and IOASSERT enabled (diagnostic DEVELOPMENT build)")
-    ap.add_argument("--iris-arp-check", action="store_true",
-                    help="add a root-only one-shot memory ownership test")
-    ap.add_argument("--iris-avc", action="store_true",
-                    help="enable the experimental Gen1 H.264 VideoToolbox encoder")
+    ap.add_argument("--iris-arp-check",action="store_true",help="add a root-only one-shot memory ownership test")
+    ap.add_argument("--iris-encode","--iris-avc",dest="iris_avc", action="store_true", help="enable the Gen1 H.264 and HEVC VideoToolbox encoders")
     ap.add_argument("--dynamic-island", type=Path, default=None,
                     help="opt-in MenuBarAgent.module (or .build/dynamic-island dir) to append to DynamicIsland.trustcache")
     args = ap.parse_args()

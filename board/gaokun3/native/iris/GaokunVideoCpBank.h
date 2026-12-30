@@ -3,6 +3,7 @@
 // The regular decoder and ADSP keep their original ArmSmmu4K policy.
 #pragma once
 #include "GaokunVideoDma.h"
+#include "GaokunEncoderSlots.h"
 #include "ArmSmmu4KAudit.h"
 #include "ArmSmmu4KStreams.h"
 #include "IrisCpPins.h"
@@ -64,7 +65,8 @@ struct Bank {
     ArmSmmu4KConfig lower{};
     ArmSmmu4KResult tables{};
     ArmSmmu4KContextConfig cfg{};
-    ArmSmmu4KRange range{};
+    ArmSmmu4KRange ranges[gk_enc_slots]{};
+    unsigned slots=1;
     ArmSmmu4KContextImage initial{};
     uint64_t *cpu=nullptr;
     bool enabled=false, touched=false;
@@ -160,25 +162,30 @@ struct Bank {
     }
     bool audit(bool live) {
         unsigned char visited[pool/kPage]{};
-        ArmSmmu4KAuditRegion region{&range,1,pool/kPage,pool/8,visited,sizeof(visited)};
+        ArmSmmu4KAuditRegion region{ranges,slots,pool/kPage,pool/8,visited,sizeof(visited)};
         ArmSmmu4KAuditConfig graph{{this,descriptor},&region,nullptr};
         ArmSmmu4KAuditResult checked{};
         r.code=live ? GkCpObserveAuditedContext(&io,bank,&cfg,&graph,&checked) :
                       GkCpAuditDeclaredContext(&cfg,&graph,&checked);
         r.seen=unsigned(checked.lower.leaf_pages);
-        return !r.code && checked.complete && r.seen==bytes/kPage;
+        return !r.code && checked.complete && r.seen==slots*bytes/kPage;
     }
-    bool build(uint64_t *mem,uint64_t pt,uint64_t data) {
+    bool build(uint64_t *mem,uint64_t pt,uint64_t data,unsigned count=1) {
+        static_assert(base==gk_enc_base && bytes==gk_enc_backing && bytes<gk_enc_stride);
+        if (count!=1 && count!=gk_enc_slots) return false;
+        const uint64_t total=uint64_t(count)*bytes;
         if (!mem || (uintptr_t(mem)&7) || !pt || !data || ((pt|data)&(pool-1)) ||
-            pt>(1ull<<36)-pool || data>(1ull<<36)-bytes ||
-            (pt<data+bytes && data<pt+pool)) return false;
+            pt>(1ull<<36)-pool || data>(1ull<<36)-total ||
+            (pt<data+total && data<pt+pool)) return false;
         r.step=2;
         cpu=mem;
-        lower={36,36,pt,bytes/kPage};
-        range={base,data,bytes,ArmSmmu4KRead|ArmSmmu4KWrite,0,2};
-        r.code=ArmSmmu4KBuild(&lower,&range,1,cpu,pool/kPage,&tables);
+        slots=count;
+        lower={36,36,pt,slots*bytes/kPage};
+        for (unsigned j=0;j<slots;++j)
+            ranges[j]={base+j*gk_enc_stride,data+j*bytes,bytes,ArmSmmu4KRead|ArmSmmu4KWrite,0,2};
+        r.code=ArmSmmu4KBuild(&lower,ranges,slots,cpu,pool/kPage,&tables);
         r.leaves=unsigned(tables.leaf_pages);
-        if (r.code || r.leaves!=bytes/kPage || tables.table_pages!=3 || io.barrier(io.cookie))return false;
+        if (r.code || r.leaves!=slots*bytes/kPage || tables.table_pages!=3 || io.barrier(io.cookie))return false;
         cfg.lower=&lower;cfg.lower_tables=&tables;cfg.asid=bank;
         return audit(false);
     }

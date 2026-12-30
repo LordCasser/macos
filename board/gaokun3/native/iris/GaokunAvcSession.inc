@@ -4,7 +4,8 @@
 namespace {
 gk_avc_controls controls(const Session *s) {
     return {s->frame_rate,uint32_t(s->caps[QcomIrisCapBitrate].value),
-        uint32_t(s->caps[QcomIrisCapGopSize].value),uint32_t(s->caps[QcomIrisCapProfileH264].value),bool(s->full_range),s->color_range_set};
+        uint32_t(s->caps[QcomIrisCapGopSize].value),uint32_t(s->caps[s->codec==QcomIrisCodecHevc ? QcomIrisCapProfileHevc :
+            QcomIrisCapProfileH264].value),bool(s->full_range),s->color_range_set,s->g1.arpAddress};
 }
 int encCap(Session *s,qcom_iris_cap id,int64_t value) {
     auto &g=s->g1;
@@ -12,7 +13,12 @@ int encCap(Session *s,qcom_iris_cap id,int64_t value) {
     switch (id) {
     case QcomIrisCapBitrate: if (value<10000 || value>160000000) return -EINVAL;break;
     case QcomIrisCapGopSize: if (value<1 || value>65535) return -EINVAL;break;
+    case QcomIrisCapProfileHevc:
+        if (s->codec!=QcomIrisCodecHevc || g.streaming || value!=0) return -EINVAL;
+        s->caps[id].value=value;
+        return 0;
     case QcomIrisCapProfileH264:
+        if (s->codec!=QcomIrisCodecH264) return -EINVAL;
         if (g.streaming || (value!=0 && value!=2 && value!=4)) return -EINVAL;
         s->caps[id].value=value;
         return 0;
@@ -42,7 +48,7 @@ int encSetup(Session *s) {
         if (rc || !b.handle || b.device_addr>UINT32_MAX) return -ENOMEM;
         b.size=n;b.type=work[j];
     }
-    if (auto rc=gk_avc_acquire(s->session_id)) return rc==-EIO ? uncertain(s,0x40001) : rc;
+    if (auto rc=gk_avc_acquire(s->session_id,&g.arpAddress)) return rc==-EIO ? uncertain(s,0x40001) : rc;
     g.arp=true;
     gk_avc_add(GkAvcSlots,1);
     auto c=channel(s);
@@ -84,6 +90,7 @@ int replyBitstream(Session *s,const uint32_t *p,uint32_t n) {
     if (eos) s->sub_state|=QcomIrisSubDrainLast|QcomIrisSubOutputPause;
     if (f.data_size) {
         gk_avc_add((b.flags&0x80u) ? GkAvcHeader : GkAvcCoded,1);
+        if (!(b.flags&0x80u)) gk_avc_add(s->codec==QcomIrisCodecHevc ? GkEncHevc : GkEncH264,1);
         gk_avc_add(GkAvcBytes,f.data_size);
     }
     slot={};
@@ -114,7 +121,8 @@ extern "C" int qcom_iris_encoder_set_format(Session *s,uint32_t w,uint32_t h,uin
         stride!=((w+127)&~127u) || scanline!=((h+31)&~31u) || !fps || fps>120) return -EINVAL;
     s->enc_raw_width=s->crop_width=w;s->enc_raw_height=s->crop_height=h;
     s->enc_stride=s->src_width=stride;s->enc_scanline=s->src_height=scanline;
-    s->dst_width=(w+15)&~15u;s->dst_height=(h+15)&~15u;
+    const unsigned mask=s->codec==QcomIrisCodecHevc ? 31u : 15u;
+    s->dst_width=(w+mask)&~mask;s->dst_height=(h+mask)&~mask;
     s->frame_rate=fps;
     const auto q=gk_iris_query(s);
     s->g1.encRaw=gk_avc_bytes(&q,QcomIrisBufInput);

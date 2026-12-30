@@ -1,6 +1,6 @@
-# Gaokun3 视频硬解和 H.264 实验编码
+# Gaokun3 视频硬解、H.264 与 HEVC 硬编
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。仅使用 `--iris-vt` 时编码关闭，ARP 域保持原状。系统级 H.264 编码需要另加 [`--iris-avc`](#videotoolbox-编码实验)。
+SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。仅使用 `--iris-vt` 时编码关闭，ARP 域保持原状。系统级 H.264 和 HEVC Main 编码需要另加 [`--iris-encode`](#videotoolbox-编码实验)。
 
 ## 真机结果
 
@@ -156,15 +156,19 @@ sudo sh tools/iris_vt_start.sh all
 
 ## VideoToolbox 编码实验
 
-仅面向 SC8280XP、26C62 和仓库锁定的 Iris 固件。保留一个可用的日用内核和独立恢复项。实验构建沿用 `gk-vfw=1 gk-vt=1`。`--iris-avc` 与合成样本专用的 `--iris-arp-check` 互斥。后者不向应用提供编码接口。构建方法如下。
+仅面向 SC8280XP、26C62 和仓库锁定的 Iris 固件。保留一个可用的日用内核和独立恢复项。实验构建沿用 `gk-vfw=1 gk-vt=1`。`--iris-encode`（兼容旧名称 `--iris-avc`，两种拼写均注册两种编码器）与合成样本专用的 `--iris-arp-check` 互斥。后者不向应用提供编码接口。构建方法如下。
 
 ```sh
 python3 -B tests/check_iris.py
 python3 -B tests/iris_vt_suite.py --avc --tsan
-python3 -B tools/build_kernel.py --iris-vt --iris-avc
+python3 -B tools/build_kernel.py --iris-vt --iris-encode
 ```
 
-硬件路径只注册 H.264。IrisMedia 和 VtHost 沿用固定版本的 [QcomIris](https://github.com/UniXNU/QcomIris)，板级会话使用 [Linux Gen1](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c) 的报文和缓冲计算。通过应用自己的 IOSurface 客户端交接 NV12 到驱动的对齐缓冲区。固件编码采用 CB101，ARP 单独绑定 CB15 的 0x2a04 和 0x2e04。当前仅支持一个活跃的编码器，输入范围在同一会话内保持不变，不使用 B 帧。关闭时必须确认固件 END。丢失确认后，只有在复位和总线排空成功时才由工作线程回收。有未完成的 DMA 则保留到重启。
+硬件编码支持 H.264 和 HEVC Main（8 位）。IrisMedia 和 VtHost 沿用固定版本的 [QcomIris](https://github.com/UniXNU/QcomIris)，板级会话使用 [Linux Gen1](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c) 的报文和缓冲计算。通过应用自己的 IOSurface 客户端交接 NV12 到驱动的对齐缓冲区。固件编码采用 CB101，ARP 单独绑定 CB15 的 0x2a04 和 0x2e04。同一会话固定为 420v 或 420f，不使用 B 帧。关闭时必须确认固件 END。丢失确认后，只有在复位和总线排空成功时才由工作线程回收。有未完成的 DMA 则保留到重启。
+
+多路编码共用一个 CB15 页表。按照[同机 Linux 的地址布局](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_buffer.c)，每路的 ARP 地址间隔 256 KiB，各映射 208 KiB，余下 48 KiB 不映射。首个编码器启动时预建 8 个槽，最后一个会话退出后撤销。8 是地址槽上限，实际并发还受固件、内存和处理能力约束。只有收到对应的 END 才能归还槽位。
+
+`kern.gaokun_avc_info` 沿用原名。`avc` 与 `hevc` 只计固件输出的有效图像，二者相加应等于 `pic`。`deferred` 计等待工作线程接帧后才确认的请求，`arp` 计占用的工作区。并发时 `fmt` 只反映最近一次表面查询，量化范围按各客户端的输入和各自码流核对。
 
 ### 应用验收
 
@@ -188,7 +192,77 @@ sysctl -n kern.gaokun_avc_info kern.gaokun_vt_info >>sample.log
 
 必须核对客户端退出状态并在 Mac 上执行 `python3 -B tests/verify_iris_vt_avc.py sample.h264 sample.log --force 12`。没有强制关键帧时省略 `--force 12`。验证器比对码流量化范围、关键帧位置与固件命令计数。客户端强制硬件、按原始时间戳校验回调，用 AVCC 样本拼成 Annex B。验证器用 FFmpeg 软件解码后按顺序核对灰阶，检查输出帧数和编码器专属计数。`hardware=1` 但 `submitted=0` 表示仍未送入固件，不能作为成功。退出后 `sessions` 两边应相同、`arp=0`，最后一个视频会话结束后 `maps=0 bytes=0`。码流为有损输出，像素允许小幅误差。
 
+HEVC 测试在尺寸前增加 `hevc`，例如 `./gaokun-vt-encode hevc 1920 1080 180 full 17 >sample.hevc 2>sample.log`。用 `--force 17` 验证该文件。双路测试在同一台平板上同时启动两份客户端。先建空目录，在目录里运行。
+
+```sh
+sysctl -n kern.gaokun_avc_info >pair.stats
+./gaokun-vt-encode 1280 720 900 full >pair.h264 2>pair-a.out & a=$!
+./gaokun-vt-encode hevc 1920 1080 900 video >pair.hevc 2>pair-h.out & b=$!
+while kill -0 "$a" 2>/dev/null && kill -0 "$b" 2>/dev/null; do
+    sysctl -n kern.gaokun_avc_info >>pair.stats
+    sleep 0.15
+done
+ac=0; hc=0
+wait "$a" || ac=$?
+wait "$b" || hc=$?
+echo "exits=$ac,$hc" >>pair.stats
+sleep 2
+sysctl -n kern.gaokun_avc_info kern.gaokun_vt_info >>pair.stats
+```
+
+把文件复制回构建机，分别验证。两条码流应各有 900 帧，且实际重叠时间内两种计数都在增长。
+
+```sh
+python3 -B tests/verify_iris_vt_avc.py pair.h264 pair-a.out --pair-stats pair.stats
+python3 -B tests/verify_iris_vt_avc.py pair.hevc pair-h.out --pair-stats pair.stats
+```
+
+### 系统录屏和回放
+
+[录屏检查](../../tests/gaokun_vt_record.m)通过 ScreenCaptureKit 的 SCRecordingOutput 只录制自己的移动测试条，不读取其他窗口、桌面、光标或音频。先在 Mac 上编译。
+
+```sh
+xcrun clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc tests/gaokun_vt_record.m \
+    -framework AppKit -framework AVFoundation -framework CoreMedia -framework ScreenCaptureKit -o gaokun-vt-record
+codesign -f -s - gaokun-vt-record
+```
+
+在平板的已登录图形会话中运行，每次使用新的文件名。`show` 模式只显示 60 秒动态窗口，适合单独检查屏幕共享。
+
+```sh
+./gaokun-vt-record hevc "$PWD/record-hevc"
+./gaokun-vt-record avc "$PWD/record-avc"
+./gaokun-vt-check --gaokun record-hevc.mov >record-hevc.mov.decode
+./gaokun-vt-check --gaokun record-avc.mov >record-avc.mov.decode
+```
+
+把 MOV、日志和回放检查结果带回 Mac 后执行以下命令。
+
+```sh
+for mode in hevc avc; do
+    python3 -B tests/verify_vt_record.py "$mode" "record-$mode"
+    python3 -B tests/verify_vt_output.py --gaokun "record-$mode.mov" "record-$mode.mov.decode"
+done
+```
+
 ### 实机与主机证据
+
+26C62、内核校验和前缀 `8ba75003` 的实测结果如下。
+
+| 项目 | 结果 |
+| --- | --- |
+| 双路同时编码 | 720p H.264 全范围与 1080p HEVC 视频范围各 900/900。修订前出现队列已满，修订后 106 次延后确认，错误为 0 |
+| HEVC 编码和 VP9 解码同时工作 | 1080p HEVC 900 帧，VP9 90 帧，重叠采样确认两路均在推进 |
+| 高分辨率及强制关键帧 | 横竖屏 HEVC 及横屏 H.264。3840×2160 各 90 帧，在序号 20 处输出 IDR。未验收长时间 4K 负载 |
+| 独立客户端与 AVAssetWriter | PianoVideo 两种格式各 90 帧编码回解。1080p 30 fps MP4 各 90 帧写入并硬解 |
+| ScreenCaptureKit 录屏 | 1280×720 H.264 152 帧、HEVC 153 帧，编码计数与文件一致。两段均通过硬解回放及软件解码逐帧时间戳、可见平面哈希对照 |
+| 硬解回归 | H.264、HEVC Main、Main10 和 VP9 Profile 0、2 各 90 帧通过 |
+
+标准屏幕共享单独核验远端画面与输入响应。测试期间编码计数未增加，不能据此宣称 Apple 标准共享调用了 Iris。这里的 HEVC Main10 仅指解码。
+
+AVPlayer 播放刚写入的 1080p H.264 和 HEVC MP4 以及独立的 Main10 样片时，每组 90 帧用了 18 个 IOSurface。三组 Metal 可见平面读回及时间戳均与软件解码一致。并发测试、硬解回归和播放完成后，驱动记录 69/69 会话、0 映射、0 流错误、0 丢帧。
+
+### 早期 H.264 单路试验记录
 
 - `d725de99` 通过 `420v` 的 512×256、1280×720、1920×1080、2560×1600 和 1600×2560 真机测试，最长单次 180 帧。独立的 PianoVideo 客户端以 `--props none` 测出 8 帧编码、回解通过。该版本仍有 `420f` 初始化、应用属性和强制关键帧的问题。经端口交接成功的查找也会抬高 `hosterr`。
 - 内核 SHA-256 前缀 `99748d25` 在 26C62 真机上按首帧选择量化范围。1280×720 的 `420v` 和 `420f` 各 60 帧，分别在第 12 和 18 帧请求 IDR。两个码流的范围与关键帧位置均经软件回解核对。系统传入的属性名为 `EncoderForceKeyframe`，兼容 `ForceKeyFrame`。`keys` 三项依次统计带帧选项的请求、识别的强制关键帧请求、成功提交的 HFI 同步帧命令。

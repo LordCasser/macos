@@ -406,7 +406,7 @@ struct Live {
     cp::Allocation *memory=nullptr;
     DomainIo<kArpBank> dev{};
     cp::Bank map{dev.kit,job.bank};
-    uint32_t sid=0;
+    EncoderSlots slots{};
     bool attach() {
         MediaLease lease(mediaRoutes);
         if (!job.cpu || !dev.gr.open(kAppsSmmuBasePa,kAppsSmmuGrSize) ||
@@ -421,7 +421,7 @@ struct Live {
             before.arpAttr!=kFault || survey.attr2 || before.dma.hits!=3 || before.fw.hits!=3 ||
             before.fw.smr!=0x84002a02 || before.fw.s2cr!=(0x03000000u|kVideoFwCandidate) ||
             before.fwNested || !globalPolicy(before.cr0) || !map.survey() ||
-            !map.build(job.cpu,job.table,job.data)) return false;
+            !map.build(job.cpu,job.table,job.data,gk_enc_slots)) return false;
         for (unsigned n=0;n<2;n++) {
             dev.routes[n]=map.route[n];
             dev.prior[n]=map.original[n];
@@ -471,10 +471,12 @@ bool releaseAfterReset(bool stopped) {
     return !poison;
 }
 }
-extern "C" int gk_avc_acquire(uint32_t sid);
+extern "C" int gk_avc_acquire(uint32_t sid,uint32_t *address);
 extern "C" bool gk_avc_release(uint32_t sid);
-extern "C" int gk_avc_acquire(uint32_t sid) {
-    if (!sid || !runtime::mayEncode() || cp::active || cp::poison) return -EBUSY;
+extern "C" int gk_avc_acquire(uint32_t sid,uint32_t *address) {
+    if (!sid || !address || !runtime::mayEncode() || cp::poison) return -EBUSY;
+    // Serialized by the device lock. No live page table edits.
+    if (cp::active) return cp::active->slots.take(sid,*address) ? 0 : -EBUSY;
     auto *entry=new cp::Live{};
     if (!entry) return -ENOMEM;
     entry->memory=cp::acquire(entry->job);
@@ -484,12 +486,15 @@ extern "C" int gk_avc_acquire(uint32_t sid) {
         delete entry;
         return cp::poison ? -EIO : -ENXIO;
     }
-    entry->sid=sid;
     cp::active=entry;
-    return 0;
+    if (entry->slots.take(sid,*address)) return 0;
+    return cp::releaseAfterReset(true) ? -EBUSY : -EIO;
 }
 extern "C" bool gk_avc_release(uint32_t sid) {
-    return runtime::mayEncode() && cp::active && cp::active->sid==sid && cp::releaseAfterReset(true);
+    // Only after the matching END. On lost END keep the entire pool
+    // until the owner proves a hardware reset and full bus drain.
+    if (!runtime::mayEncode() || !cp::active || !cp::active->slots.drop(sid)) return false;
+    return cp::active->slots.used || cp::releaseAfterReset(true);
 }
 #endif
 

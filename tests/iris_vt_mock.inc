@@ -175,7 +175,7 @@ static void testCloseAndCapabilities() {
     CHECK(iris_media_devices()==2 && iris_media_is_up(1) && !iris_media_is_up(2));
     uint32_t avc=0;
     CHECK(iris_media_open(1,&avc)==0 && avc);
-    uint32_t unsupported[52]={9,0,1280,720,hevc};
+    uint32_t unsupported[52]={9,0,1280,720,0x30395056}; // VP9 encoder
     CHECK(iris_media_ioctl(1,avc,5,unsupported,sizeof(unsupported),sizeof(unsupported))==22);
     CHECK(iris_media_close(1,avc)==0);
 #else

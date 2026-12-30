@@ -4,15 +4,18 @@
 #include "IrisEncoder.inc"
 _Static_assert(HFI_BUFFER_ARP_ENC==gk_avc_arp_bytes && QCOM_CPNP_IOVA_START==gk_avc_arp,"ARP ABI");
 _Static_assert(ARRAY_SIZE(sm8250_enc_ip_int_buf_tbl)==3,"review VPU2 work buffers");
+_Static_assert(IRIS_ENC_ARP_CP_SLOTS==gk_enc_slots && IRIS_ENC_ARP_CP_SLOT_SIZE==gk_enc_stride &&
+               gk_enc_base==QCOM_CPNP_IOVA_START && gk_enc_base+gk_enc_slots*gk_enc_stride<=QCOM_CPNP_IOVA_END &&
+               gk_enc_backing>=HFI_BUFFER_ARP_ENC,"CP non-pixel slot layout");
 uint32_t gk_avc_stats[GkAvcCount];
 
 static bool setup(struct view *v,const struct qcom_iris_buffer_query *q)
 {
-    if (!q || !q->encoder || q->codec!=QcomIrisCodecH264 || q->num_vpp_pipe!=4 || q->ten_bit ||
+    if (!q || !q->encoder || (q->codec!=QcomIrisCodecH264 && q->codec!=QcomIrisCodecHevc) || q->num_vpp_pipe!=4 || q->ten_bit ||
         q->crop_width<128 || q->crop_height<128 || q->crop_width>4096 || q->crop_height>4096 ||
         (q->crop_width|q->crop_height)&1u || q->src_width!=ALIGN(q->crop_width,128u) ||
-        q->src_height!=ALIGN(q->crop_height,32u) || q->dst_width!=ALIGN(q->crop_width,16u) ||
-        q->dst_height!=ALIGN(q->crop_height,16u)) return false;
+        q->src_height!=ALIGN(q->crop_height,32u) || q->dst_width!=ALIGN(q->crop_width,(q->codec==QcomIrisCodecHevc ? 32u : 16u)) ||
+        q->dst_height!=ALIGN(q->crop_height,(q->codec==QcomIrisCodecHevc ? 32u : 16u))) return false;
     struct qcom_iris_buffer_query fmt=*q;
     fmt.stage=1;
     fmt.max_mbpf=138240;
@@ -62,11 +65,15 @@ int gk_avc_setup(const struct gk_gen1_channel *c,const struct qcom_iris_buffer_q
     s->frame_rate=ctl->fps;
     if (iris_vpu_buf_size(s,BUF_ARP)!=HFI_BUFFER_ARP_ENC || iris_vpu_buf_count(s,BUF_ARP)!=1)
         return -EINVAL;
+    if (ctl->address<gk_enc_base || (ctl->address-gk_enc_base)%gk_enc_stride ||
+        ctl->address>=gk_enc_base+gk_enc_slots*gk_enc_stride) return -EINVAL;
+    const bool hevc=q->codec==QcomIrisCodecHevc;
+    if (hevc && ctl->profile!=0) return -EINVAL;
     const uint32_t rate=HFI_RATE_CONTROL_CBR_CFR;
     // venus/venc.c: one means every I picture is a random access point.
     const uint32_t idrPeriod=1;
-    const struct hfi_profile_level pl={.profile=ctl->profile==0 ? 1u : ctl->profile==2 ? 2u : 4u,
-                                       .level=iris_h264_level_hfi(s,0)};
+    const struct hfi_profile_level pl={.profile=hevc || ctl->profile==0 ? 1u : ctl->profile==2 ? 2u : 4u,
+                                       .level=hevc ? iris_hevc_level_hfi(s,0) : iris_h264_level_hfi(s,0)};
     if (iris_hfi_gen1_set_frame_rate(s,0) || iris_hfi_gen1_set_stride(s,0) ||
         iris_hfi_gen1_set_resolution(s,0) || iris_hfi_gen1_set_raw_format(s,0) ||
         iris_hfi_gen1_set_num_bufs(s,0) ||
@@ -80,7 +87,7 @@ int gk_avc_setup(const struct gk_gen1_channel *c,const struct qcom_iris_buffer_q
         if (hfi_gen1_set_property(s,HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO,&color,sizeof(color)))
             return -EIO;
     }
-    struct iris_buffer arp={.type=BUF_ARP,.buffer_size=gk_avc_arp_bytes,.device_addr=gk_avc_arp,.cp_dma=1};
+    struct iris_buffer arp={.type=BUF_ARP,.buffer_size=gk_avc_arp_bytes,.device_addr=ctl->address,.cp_dma=1};
     return iris_hfi_gen1_queue_internal_buffer(s,&arp);
 }
 int gk_avc_buffer(const struct gk_gen1_channel *c,const struct gk_gen1_buffer *b)
