@@ -134,7 +134,7 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 self.assertEqual(len(patched), len(arm64e))
                 di.verify_patched_instructions(patched)
 
-                # Only bytes within the exact 29 patch sites changed.
+                # Only bytes within the exact 54 patch sites changed.
                 changed_offsets = [i for i, (a, b) in enumerate(zip(arm64e, patched)) if a != b]
                 expected_ranges = {off + k for s in di.PATCH_SITES for off in (s.offset,) for k in range(4)}
                 self.assertTrue(set(changed_offsets) <= expected_ranges)
@@ -144,21 +144,38 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "already patched"):
                     di.patch_arm64e_binary(patched)
 
-    def test_v2_patch_table_invariants(self):
-        self.assertEqual(len(di.PATCH_SITES), 29)
+    def test_v3_patch_table_invariants(self):
+        self.assertEqual(di.PATCH_VERSION, 3)
+        self.assertEqual(len(di.PATCH_SITES), 54)
         offsets = [s.offset for s in di.PATCH_SITES]
         self.assertEqual(len(offsets), len(set(offsets)))
+        self.assertEqual(offsets, sorted(offsets))
         for s in di.PATCH_SITES:
             self.assertEqual(s.offset % 4, 0)
             self.assertNotEqual(s.original, s.patched)
 
-        # Superseded v1 sites must be absent; all 5 v2 groups must be present.
-        offset_set = set(offsets)
-        for v1_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668):
-            self.assertNotIn(v1_off, offset_set)
-        for required in (0x1B7BFC, 0x1FAB0C, 0x1FAB64, 0x200C68, 0x200C98, 0x1DB8F8, 0x41FA54, 0x41FAB0):
-            self.assertIn(required, offset_set)
-        self.assertEqual(di.MIN_ARM64E_OFFSET, 0x41FAB4)
+        # Superseded v1 sites and reverted v2 site (0x41FAB0) must be absent.
+        by_offset = {s.offset: s for s in di.PATCH_SITES}
+        for obsolete_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668, 0x41FAB0):
+            self.assertNotIn(obsolete_off, by_offset)
+
+        # All 8 v3 groups (A=1, B=6, C1=13, C2=2, C3=1, D=10, E=7, F=14) must be present.
+        group_counts: dict[str, int] = {}
+        for s in di.PATCH_SITES:
+            grp = s.description.split(":", 1)[0]
+            group_counts[grp] = group_counts.get(grp, 0) + 1
+        self.assertEqual(
+            group_counts,
+            {"A": 1, "B": 6, "C1": 13, "C2": 2, "C3": 1, "D": 10, "E": 7, "F": 14},
+        )
+        # Spot-check v3 key semantic updates: capsule corner radius, .zones(1) phase,
+        # .fixed(tag=0) Group D, mitosisContainer.isHidden (E), softwareView opacity (F).
+        self.assertEqual(by_offset[0x1FAB5C].patched, 0xFD001A6C)  # str d12, [x19, #0x30]
+        self.assertEqual(by_offset[0x1DA484].patched, 0xD503201F)  # nop
+        self.assertEqual(by_offset[0x41FAA4].patched, 0x52800009)  # mov w9, #0x0 (.fixed)
+        self.assertEqual(by_offset[0x1A89F4].patched, 0x3915C909)  # strb w9, [x8, #0x572]
+        self.assertEqual(by_offset[0x1B8C24].patched, 0x94101C2B)  # bl 0x1005bfcd0 (memcpy)
+        self.assertEqual(di.MIN_ARM64E_OFFSET, 0x41FAB0)
 
     def test_rejects_arm64e_x1_only_or_opcode_mismatch(self):
         x1_only = bytes(_make_synthetic_arm64e(subtype=12))
@@ -172,9 +189,10 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(bad))
 
-        # Partially patched input (e.g. v1 binary with only Group A matching v2 patched) must fail as opcode mismatch.
+        # Partially patched input (e.g. v2 binary with 0x1FAB5C=0xFD001A62) must fail as opcode mismatch.
         partial = _make_synthetic_arm64e(subtype=2)
-        struct.pack_into("<I", partial, di.PATCH_SITES[0].offset, di.PATCH_SITES[0].patched)
+        struct.pack_into("<I", partial, 0x1B7BFC, 0x14000072)
+        struct.pack_into("<I", partial, 0x1FAB5C, 0xFD001A62)
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(partial))
 
@@ -229,6 +247,99 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         self.assertTrue(info["has_entitlements"])
         self.assertTrue(info["has_der_entitlements"])
         self.assertEqual(info["flags"], di.CS_ADHOC)
+
+    def test_build_bundle_manifest_v3(self):
+        arm64e = bytes(_make_synthetic_arm64e(subtype=2))
+        cd_payload = bytearray(64)
+        struct.pack_into(">II", cd_payload, 0, di.CSMAGIC_CODEDIRECTORY, len(cd_payload))
+        struct.pack_into(
+            ">IIIIIIIBBBB",
+            cd_payload,
+            8,
+            0x20400,
+            di.CS_ADHOC,
+            44,
+            44,
+            0,
+            0,
+            0x10000,
+            32,
+            di.CS_HASHTYPE_SHA256,
+            0,
+            di.ARM64E_PAGE_SHIFT,
+        )
+        ent_blob = struct.pack(">II", 0xFADE7171, 8)
+        der_blob = struct.pack(">II", 0xFADE7172, 8)
+        sb_hdr = 12 + 3 * 8
+        off_cd = sb_hdr
+        off_ent = off_cd + len(cd_payload)
+        off_der = off_ent + len(ent_blob)
+        sb_len = off_der + len(der_blob)
+        sb = (
+            struct.pack(">III", di.CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 3)
+            + struct.pack(">II", di.CSSLOT_CODEDIRECTORY, off_cd)
+            + struct.pack(">II", di.CSSLOT_ENTITLEMENTS, off_ent)
+            + struct.pack(">II", di.CSSLOT_DER_ENTITLEMENTS, off_der)
+            + bytes(cd_payload)
+            + ent_blob
+            + der_blob
+        )
+        expected_cdhash = hashlib.sha256(cd_payload).hexdigest()[:40]
+        ent_xml = b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.private.test</key><true/></dict></plist>'
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_app = root / "src/MenuBarAgent.app"
+            (src_app / "Contents/MacOS").mkdir(parents=True)
+            (src_app / "Contents/_CodeSignature").mkdir(parents=True)
+            (src_app / di.INFO_PLIST_REL).write_bytes(
+                b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                b'<key>CFBundleIdentifier</key><string>com.apple.MenuBarAgent</string>'
+                b'</dict></plist>'
+            )
+            (src_app / di.EXECUTABLE_REL).write_bytes(arm64e)
+            (src_app / di.CODE_RESOURCES_REL).write_bytes(b"<plist/>")
+            out_dir = root / "out"
+
+            def fake_run(cmd, check=True, **kwargs):
+                if cmd[0] == "codesign" and "--force" in cmd:
+                    dst_app = Path(cmd[-1])
+                    dst_exe = dst_app / di.EXECUTABLE_REL
+                    buf = bytearray(dst_exe.read_bytes())
+                    cs_off = len(buf)
+                    buf.extend(sb)
+                    struct.pack_into("<6I", buf, 0, di.MH_MAGIC_64, di.CPU_TYPE_ARM64, 0x80000002, 2, 1, 16)
+                    struct.pack_into("<IIII", buf, 32, di.LC_CODE_SIGNATURE, 16, cs_off, len(sb))
+                    dst_exe.write_bytes(bytes(buf))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_check_output(cmd, **kwargs):
+                if "--entitlements" in cmd:
+                    return ent_xml
+                if "-dvvv" in cmd:
+                    return (
+                        f"Identifier={di.BUNDLE_ID}\n"
+                        "Format=app bundle with Mach-O thin (arm64e)\n"
+                        "Signature=adhoc\n"
+                        f"CDHash={expected_cdhash}\n"
+                    )
+                raise AssertionError(f"unexpected check_output: {cmd}")
+
+            with (
+                mock.patch.object(di.sp, "run", side_effect=fake_run),
+                mock.patch.object(di.sp, "check_output", side_effect=fake_check_output),
+                mock.patch.object(di.shutil, "which", return_value=None),
+            ):
+                manifest = di.build_bundle(src_app, out_dir)
+
+            self.assertEqual(manifest["patch_version"], 3)
+            self.assertEqual(manifest["cdhash"], expected_cdhash)
+            self.assertEqual(len(manifest["patch_sites"]), 54)
+            manifest_offs = [int(s["offset"], 16) for s in manifest["patch_sites"]]
+            self.assertEqual(manifest_offs, sorted(manifest_offs))
+            saved = json.loads((out_dir / di.MANIFEST_NAME).read_text())
+            self.assertEqual(saved["patch_version"], 3)
+            self.assertEqual(len(saved["patch_sites"]), 54)
 
 
 class TestDynamicIslandTrustCache(unittest.TestCase):

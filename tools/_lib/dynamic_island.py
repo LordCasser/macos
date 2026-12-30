@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """On-demand Dynamic Island builder and TrustCache v2 helpers for Gaokun3 (26C62).
 
-Patches the 29 verified arm64e instructions in Apple's macOS 27.3 (26C62)
-MenuBarAgent binary for Scheme 2 on-demand Dynamic Island:
+Patches the 54 verified arm64e instructions (zero code caves) in Apple's
+macOS 27.3 (26C62) MenuBarAgent binary for v3 on-demand Dynamic Island:
   - Omits the idle black sensor shield (Group A)
-  - Collapses the inert primary pill in-place at top-center (midX, topY) with
-    zero size/radius and zero residual blur/shadow/keyline on idle & collapse
-    back to inert (Group B)
-  - Collapses the inert exclusion frame to (midX, y, 0, h) and skips
-    formUnion(inertFrame) when a primary pill is active (Groups C1 & C2)
-  - Emits canonical Optional<ExclusionArea>.none (0xff) when idle so the menu
-    bar spans full width with zero idle gap, while restoring dynamic exclusion
-    and smooth spacing compression only while Dynamic Island is active (Group D)
+  - Collapses the inert primary pill in-place at top-center (midX, topY) while
+    preserving capsule corner radius (32.0 pt) to prevent sharp-square corners
+    during ToInert collapse (Group B)
+  - Collapses the inert exclusion frame to (midX, y, 0, h), skips
+    formUnion(inertFrame) when active, and keeps CenterHUD exclusion phase in
+    .zones(1) across transient alerts and expanded Live Activities so live
+    exclusion geometry reaches MenuBarSteadyStateLayoutComponent (Groups C1-C3)
+  - Emits .fixed(currentFrame) (tag=0) when active so menu bar items compact
+    and push aside cleanly instead of overlapping, and emits canonical
+    Optional<ExclusionArea>.none (0xff) when idle (Group D)
+  - Hides mitosisContainer when !isMitosisEnabled (Group E) and animates
+    softwareView opacity to 0.0 during ToInert using containerSpring (Group F)
+    so no opaque shrinking black block remains on dismissal
 
 Never embeds or tracks any Apple binary or resource.
 """
@@ -65,6 +70,7 @@ TRUSTCACHE_V2_VERSION = 2
 TRUSTCACHE_V2_HEADER_BYTES = 24
 TRUSTCACHE_V2_ENTRY_BYTES = 24
 TRUSTCACHE_V2_ENTRY_TAIL = bytes((CS_HASHTYPE_SHA256, 0, 0, 0))
+PATCH_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -76,31 +82,89 @@ class PatchSite:
 
 
 # Verified against live 26C62 MenuBarAgent arm64e slice (8,095,072 bytes;
-# file_offset == vmaddr - 0x100000000):
+# file_offset == vmaddr - 0x100000000; 54 sites strictly sorted by offset,
+# zero code caves):
+# - Group E (0x1A89E4..0x1A8AB8, 7 sites): CenterHUDMultiZoneMitosisBackgroundViewsComponent
+#   (0x1001a8800). Reuses dead QA debugBackgroundVisualization branch
+#   (0x1A89E8..0x1A89F8) inside existing swift_beginAccess to set
+#   mitosisContainer.isHidden (+0x572) = !isMitosisEnabled (w24 == 0).
 # - Group A (0x1B7BFC, 1 site): CenterHUDSensorCoveringViewComponent
-#   (0x1001b7af4..0x1001b7ddc). After initializing empty OrderedDictionary at
-#   [x22] and carving pure stack allocas, jumps directly to epilogue 0x1001b7dc4
-#   (zero ARC or stack leaks), omitting the idle black sensor shield entry.
+#   (0x1001b7af4..0x1001b7ddc). Jumps directly to epilogue 0x1001b7dc4 after
+#   initializing empty OrderedDictionary at [x22], omitting the idle black
+#   sensor shield entry with zero ARC or stack leaks.
+# - Group F (0x1B8BF8..0x1B8D14, 14 sites): CenterHUDStandardZoneBackgroundViewComponent
+#   (0x1001b88e0). Reuses dead QA debugBackgroundVisualization branch
+#   (0x1B8BFC..0x1B8C28) inside existing swift_beginAccess to animate
+#   softwareView.standard.opacity (+0x498..+0x4e0, 73 B Animated<Double>) to
+#   (containerGeometry.size.width > 0.0) ? 1.0 : 0.0 (NaN-safe via fcsel gt)
+#   using [x28+0x10..+0x50] containerSpring via memcpy stub 0x1005bfcd0.
+# - Group C3 (0x1DA484, 1 site): CenterHUDExclusionAreaDeterminationComponent.update
+#   (0x1001da484). NOPs tbz w28, #0x0 so phase stays .zones(1) across
+#   transient alerts and expanded Live Activities (preserving balanced
+#   assignWithTake/endAccess/Phase destroy at 0x1001da564).
+# - Group C2 (0x1DB8F8..0x1DB8FC, 2 sites): CenterHUDExclusionAreaDeterminationComponent
+#   (0x1001db7bc). Stores primaryRect directly as currentFrame and skips
+#   MacSystemUI.Rect.formUnion(inertFrame) when a primary pill is active.
 # - Group B (0x1FAB0C..0x1FAB64, 6 sites): CenterHUDInertPrimaryPill
-#   (0x1001fa940). Computes top-center (midX, topY) via anchor (0.5, 0.0) and
+#   (0x1001fa940). Computes top-center (midX, topY) via anchor (0.5, 0.0),
 #   writes containerSize=(0,0), containerPosition=(midX, topY),
-#   containerAnchorPoint=(0,0), containerCornerRadius=0.0,
-#   contentContainerSize=(0,0), contentContainerPosition=(0,0), leaving all 5
-#   callers NaN/div-by-0 free and active compact/expanded pills untouched.
+#   containerAnchorPoint=(0,0), containerCornerRadius=d12 (32.0 pt capsule),
+#   contentContainerSize=(0,0), contentContainerPosition=(0,0).
 # - Group C1 (0x200C68..0x200C98, 13 sites): inertFrame leaf helper
 #   (0x100200c64..0x100200c9c; only 2 callers: 0x1001db838 & 0x1001fa9d0),
 #   preserving pacibsp/retab with zero SP delta. Returns (origX + 0.5*origW, y)
 #   and (0.0, h) while preserving the menuBar y/h override when [x8+0x860] == 1.
-# - Group C2 (0x1DB8F8..0x1DB8FC, 2 sites): CenterHUDExclusionAreaDeterminationComponent
-#   (0x1001db7bc). Stores primaryRect directly as currentFrame and skips
-#   MacSystemUI.Rect.formUnion(inertFrame) when a primary pill is active.
-# - Group D (0x41FA54..0x41FAB0, 7 sites): MenuBarSteadyStateLayoutComponent
-#   (0x10041fa38). Inlines the enum-tag test preserving currentFrame in q2/q3
-#   (d3 = currentFrame.size.width) and emits canonical Optional.none (0xff) when
-#   width <= 0.0 (eliminating the 40 pt -20 pt inset gap while idle) while
-#   preserving .expandable(inertFrame, currentFrame) (tag = 1) when active and
-#   keeping physical-notch fallback (0x10041fa68..0x10041faa0) intact.
+# - Group D (0x41FA4C..0x41FAAC, 10 sites; 0x41FAB0 unchanged 0x14000006):
+#   MenuBarSteadyStateLayoutComponent (0x10041fa38). Loads currentFrame into
+#   q0/q1 (d1=width), preserves physical-notch fallback on tag 0xfe, branches
+#   to canonical Optional.none (0xff) when width <= 0.0 or NaN (b.le), and
+#   emits .fixed(currentFrame) (tag=0, v2=v3=0) when active so
+#   canCompactLeadingSpacing and CompactForSingleItemAfterExclusionAreaPass
+#   push menu bar items cleanly without overlap.
 PATCH_SITES: tuple[PatchSite, ...] = (
+    # Group E — Hide mitosisContainer when !isMitosisEnabled (CenterHUDMultiZoneMitosisBackgroundViewsComponent)
+    PatchSite(
+        offset=0x1A89E4,
+        original=0x36000149,  # tbz w9, #0x0, 0x1001a8a0c
+        patched=0x1400000A,   # b 0x1001a8a0c
+        description="E: bypass dead QA debugBackgroundVisualization branch",
+    ),
+    PatchSite(
+        offset=0x1A89E8,
+        original=0xB9005E7F,  # str wzr, [x19, #0x5c]
+        patched=0x8B0802A8,   # add x8, x21, x8
+        description="E: replay displaced view-model pointer calculation (x8 = x21 + x8)",
+    ),
+    PatchSite(
+        offset=0x1A89EC,
+        original=0xD0002168,  # adrp x8, 0x1005d6000
+        patched=0x7100031F,   # cmp w24, #0x0
+        description="E: test isMitosisEnabled (w24 == 0)",
+    ),
+    PatchSite(
+        offset=0x1A89F0,
+        original=0x3DC0B900,  # ldr q0, [x8, #0x2e0]
+        patched=0x1A9F17E9,   # cset w9, eq
+        description="E: compute w9 = !isMitosisEnabled",
+    ),
+    PatchSite(
+        offset=0x1A89F4,
+        original=0x3D801260,  # str q0, [x19, #0x40]
+        patched=0x3915C909,   # strb w9, [x8, #0x572]
+        description="E: set mitosisContainer.isHidden = !isMitosisEnabled",
+    ),
+    PatchSite(
+        offset=0x1A89F8,
+        original=0xD0002128,  # adrp x8, 0x1005ce000
+        patched=0x14000031,   # b 0x1001a8abc
+        description="E: return to mitosis background copy sequence at 0x1001a8abc",
+    ),
+    PatchSite(
+        offset=0x1A8AB8,
+        original=0x8B0802A8,  # add x8, x21, x8
+        patched=0x17FFFFCC,   # b 0x1001a89e8
+        description="E: branch into reused QA block inside swift_beginAccess to update mitosisContainer.isHidden",
+    ),
     # Group A — Omit idle black sensor shield (CenterHUDSensorCoveringViewComponent)
     PatchSite(
         offset=0x1B7BFC,
@@ -108,7 +172,112 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0x14000072,   # b 0x1001b7dc4 (epilogue)
         description="A: omit idle black sensor shield entry from OrderedDictionary",
     ),
-    # Group B — Full inert primary pill vanish (CenterHUDInertPrimaryPill)
+    # Group F — Fade softwareView opacity on ToInert using containerSpring (CenterHUDStandardZoneBackgroundViewComponent)
+    PatchSite(
+        offset=0x1B8BF8,
+        original=0x540001A1,  # b.ne 0x1001b8c2c
+        patched=0x1400000D,   # b 0x1001b8c2c
+        description="F: bypass dead QA debugBackgroundVisualization branch",
+    ),
+    PatchSite(
+        offset=0x1B8BFC,
+        original=0xF940AB16,  # ldr x22, [x24, #0x150]
+        patched=0x391246FA,   # strb w26, [x23, #0x491]
+        description="F: replay displaced softwareView.isHidden store",
+    ),
+    PatchSite(
+        offset=0x1B8C00,
+        original=0x8B160280,  # add x0, x20, x22
+        patched=0xFD400780,   # ldr d0, [x28, #0x8]
+        description="F: load containerGeometry.size.width into d0",
+    ),
+    PatchSite(
+        offset=0x1B8C04,
+        original=0x910AE261,  # add x1, x19, #0x2b8
+        patched=0x1E602008,   # fcmp d0, #0.0
+        description="F: compare containerGeometry.size.width against 0.0",
+    ),
+    PatchSite(
+        offset=0x1B8C08,
+        original=0x52800022,  # mov w2, #0x1
+        patched=0x1E6E1001,   # fmov d1, #1.0
+        description="F: load active opacity 1.0 into d1",
+    ),
+    PatchSite(
+        offset=0x1B8C0C,
+        original=0xD2800003,  # mov x3, #0x0
+        patched=0x6F00E402,   # movi.2d v2, #0
+        description="F: load inert opacity 0.0 into d2",
+    ),
+    PatchSite(
+        offset=0x1B8C10,
+        original=0x94101D14,  # bl 0x1005c0060
+        patched=0x1E62CC20,   # fcsel d0, d1, d2, gt
+        description="F: select opacity = (width > 0.0) ? 1.0 : 0.0 (NaN-safe)",
+    ),
+    PatchSite(
+        offset=0x1B8C14,
+        original=0x52800017,  # mov w23, #0x0
+        patched=0xFD024EE0,   # str d0, [x23, #0x498]
+        description="F: store softwareView.standard.opacity target value",
+    ),
+    PatchSite(
+        offset=0x1B8C18,
+        original=0x6F03F601,  # fmov.2d v1, #1.0
+        patched=0x911282E0,   # add x0, x23, #0x4a0
+        description="F: set memcpy dst = &softwareView.standard.opacity.animation",
+    ),
+    PatchSite(
+        offset=0x1B8C1C,
+        original=0x6F00E400,  # movi.2d v0, #0
+        patched=0x91004381,   # add x1, x28, #0x10
+        description="F: set memcpy src = &containerSpring",
+    ),
+    PatchSite(
+        offset=0x1B8C20,
+        original=0xAD038660,  # stp q0, q1, [x19, #0x70]
+        patched=0x52800822,   # mov w2, #0x41
+        description="F: set memcpy length = 65 B Animated<Double> animation payload",
+    ),
+    PatchSite(
+        offset=0x1B8C24,
+        original=0x1E6E1008,  # fmov d8, #1.0
+        patched=0x94101C2B,   # bl 0x1005bfcd0 (memcpy)
+        description="F: copy containerSpring into softwareView.standard.opacity animation",
+    ),
+    PatchSite(
+        offset=0x1B8C28,
+        original=0x14000018,  # b 0x1001b8c88
+        patched=0x1400003C,   # b 0x1001b8d18
+        description="F: return to standard zone background update at 0x1001b8d18",
+    ),
+    PatchSite(
+        offset=0x1B8D14,
+        original=0x391246FA,  # strb w26, [x23, #0x491]
+        patched=0x17FFFFBA,   # b 0x1001b8bfc
+        description="F: branch into reused QA block inside swift_beginAccess to animate softwareView opacity",
+    ),
+    # Group C3 — Keep exclusion phase in .zones(1) across transient alerts & expanded states
+    PatchSite(
+        offset=0x1DA484,
+        original=0x360002BC,  # tbz w28, #0x0, 0x1001da4d8
+        patched=0xD503201F,   # nop
+        description="C3: keep CenterHUDExclusionAreaDeterminationComponent.phase in .zones(1)",
+    ),
+    # Group C2 — Skip formUnion(inertFrame) when primary active (CenterHUDExclusionAreaDeterminationComponent)
+    PatchSite(
+        offset=0x1DB8F8,
+        original=0xAD790BA3,  # ldp q3, q2, [x29, #-0xe0]
+        patched=0xAD3807A0,   # stp q0, q1, [x29, #-0x100]
+        description="C2: store active primaryRect directly as currentFrame",
+    ),
+    PatchSite(
+        offset=0x1DB8FC,
+        original=0xAD3A0FA2,  # stp q2, q3, [x29, #-0xc0]
+        patched=0x14000005,   # b 0x1001db910
+        description="C2: bypass formUnion(inertFrame) and jump to adjunct check",
+    ),
+    # Group B — Full inert primary pill vanish with capsule corner radius (CenterHUDInertPrimaryPill)
     PatchSite(
         offset=0x1FAB0C,
         original=0x6F00E400,  # movi.2d v0, #0
@@ -125,7 +294,7 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         offset=0x1FAB50,
         original=0xAD000A64,  # stp q4, q2, [x19]
         patched=0x6F00E402,   # movi.2d v2, #0
-        description="B: zero q2 = (0.0, 0.0) for inert pill size and radius",
+        description="B: zero q2 = (0.0, 0.0) for inert pill size and anchor",
     ),
     PatchSite(
         offset=0x1FAB54,
@@ -136,8 +305,8 @@ PATCH_SITES: tuple[PatchSite, ...] = (
     PatchSite(
         offset=0x1FAB5C,
         original=0xFD001A68,  # str d8, [x19, #0x30]
-        patched=0xFD001A62,   # str d2, [x19, #0x30]
-        description="B: store containerCornerRadius = 0.0",
+        patched=0xFD001A6C,   # str d12, [x19, #0x30]
+        description="B: store containerCornerRadius = d12 (32.0 pt) to keep capsule corners during ToInert",
     ),
     PatchSite(
         offset=0x1FAB64,
@@ -224,61 +393,66 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0xD503201F,   # nop
         description="C1: pad leaf helper before unchanged retab",
     ),
-    # Group C2 — Skip formUnion(inertFrame) when primary active (CenterHUDExclusionAreaDeterminationComponent)
+    # Group D — Emit .fixed(currentFrame) (tag=0) when active, Optional.none (0xff) when idle (MenuBarSteadyStateLayoutComponent)
     PatchSite(
-        offset=0x1DB8F8,
-        original=0xAD790BA3,  # ldp q3, q2, [x29, #-0xe0]
-        patched=0xAD3807A0,   # stp q0, q1, [x29, #-0x100]
-        description="C2: store active primaryRect directly as currentFrame",
+        offset=0x41FA4C,
+        original=0xAD400400,  # ldp q0, q1, [x0]
+        patched=0xAD410400,   # ldp q0, q1, [x0, #0x20]
+        description="D: load currentFrame into q0 (origin) and q1 (size; d1=width)",
     ),
     PatchSite(
-        offset=0x1DB8FC,
-        original=0xAD3A0FA2,  # stp q2, q3, [x29, #-0xc0]
-        patched=0x14000005,   # b 0x1001db910
-        description="C2: bypass formUnion(inertFrame) and jump to adjunct check",
+        offset=0x41FA50,
+        original=0xAD108261,  # stp q1, q0, [x19, #0x210]
+        patched=0x3941A008,   # ldrb w8, [x0, #0x68]
+        description="D: inline exclusion state tag load without clobbering q0/q1",
     ),
-    # Group D — Emit Optional<ExclusionArea>.none (0xff) when idle (MenuBarSteadyStateLayoutComponent)
     PatchSite(
         offset=0x41FA54,
         original=0xAD410400,  # ldp q0, q1, [x0, #0x20]
-        patched=0xAD410C02,   # ldp q2, q3, [x0, #0x20]
-        description="D: load currentFrame into q2 (origin) and q3 (size; d3=width)",
-    ),
-    PatchSite(
-        offset=0x41FA58,
-        original=0xAD0F8261,  # stp q1, q0, [x19, #0x1f0]
-        patched=0xAD0F8A63,   # stp q3, q2, [x19, #0x1f0]
-        description="D: preserve mirror spill of currentFrame from q3, q2",
-    ),
-    PatchSite(
-        offset=0x41FA5C,
-        original=0x97FF788E,  # bl 0x1003fdc94
-        patched=0x3941A008,   # ldrb w8, [x0, #0x68]
-        description="D: inline exclusion state tag load without clobbering q0..q3",
-    ),
-    PatchSite(
-        offset=0x41FA60,
-        original=0x7100041F,  # cmp w0, #0x1
         patched=0x7103F91F,   # cmp w8, #0xfe
         description="D: compare exclusion tag against 0xfe preserving notch fallback",
     ),
     PatchSite(
+        offset=0x41FA58,
+        original=0xAD0F8261,  # stp q1, q0, [x19, #0x1f0]
+        patched=0x54000080,   # b.eq 0x10041fa68
+        description="D: branch to physical-notch fallback when tag == 0xfe",
+    ),
+    PatchSite(
+        offset=0x41FA5C,
+        original=0x97FF788E,  # bl 0x1003fdc94
+        patched=0x1E602028,   # fcmp d1, #0.0
+        description="D: test currentFrame.size.width against 0.0",
+    ),
+    PatchSite(
+        offset=0x41FA60,
+        original=0x7100041F,  # cmp w0, #0x1
+        patched=0x540002AD,   # b.le 0x10041fab4
+        description="D: emit canonical Optional.none (0xff) when width <= 0.0 or NaN",
+    ),
+    PatchSite(
+        offset=0x41FA64,
+        original=0x54000201,  # b.ne 0x10041faa4
+        patched=0x14000010,   # b 0x10041faa4
+        description="D: branch to .fixed(currentFrame) emission when active width > 0.0",
+    ),
+    PatchSite(
+        offset=0x41FAA4,
+        original=0x52800029,  # mov w9, #0x1
+        patched=0x52800009,   # mov w9, #0x0
+        description="D: emit .fixed exclusion tag (0) to enable menu bar compaction and push-aside",
+    ),
+    PatchSite(
         offset=0x41FAA8,
         original=0xAD508261,  # ldp q1, q0, [x19, #0x210]
-        patched=0x1E602068,   # fcmp d3, #0.0
-        description="D: test currentFrame.size.width > 0.0",
+        patched=0x6F00E402,   # movi.2d v2, #0
+        description="D: zero unused q2 payload for .fixed(currentFrame)",
     ),
     PatchSite(
         offset=0x41FAAC,
         original=0xAD4F8A63,  # ldp q3, q2, [x19, #0x1f0]
-        patched=0x540000EC,   # b.gt 0x10041fac8
-        description="D: keep .expandable exclusion (tag=1) when active width > 0.0",
-    ),
-    PatchSite(
-        offset=0x41FAB0,
-        original=0x14000006,  # b 0x10041fac8
-        patched=0xD503201F,   # nop (fall through to Optional.none 0xff)
-        description="D: fall through to canonical Optional.none (0xff) when idle",
+        patched=0x6F00E403,   # movi.2d v3, #0
+        description="D: zero unused q3 payload before unchanged b 0x10041fac8 at 0x41FAB0",
     ),
 )
 
@@ -337,7 +511,7 @@ def extract_arm64e_slice(data: bytes) -> tuple[bytes, str]:
 
 
 def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
-    """Validate all 29 original 26C62 instructions and return patched arm64e bytes."""
+    """Validate all 54 original 26C62 instructions and return patched arm64e bytes."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError(
@@ -367,7 +541,7 @@ def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
 
 
 def verify_patched_instructions(arm64e_bytes: bytes) -> None:
-    """Confirm all 29 patched instructions are present at their exact offsets."""
+    """Confirm all 54 patched instructions are present at their exact offsets."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError("patched arm64e slice truncated")
@@ -679,7 +853,7 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
 
         manifest = {
             "bundle_id": BUNDLE_ID,
-            "patch_version": 2,
+            "patch_version": PATCH_VERSION,
             "arch": "arm64e",
             "input_container": container_kind,
             "input_sha256": orig_sha256,
