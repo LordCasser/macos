@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """On-demand Dynamic Island builder and TrustCache v2 helpers for Gaokun3 (26C62).
 
-Patches the five verified arm64e instructions in Apple's macOS 27.3 (26C62)
-MenuBarAgent binary so the idle black sensor shield is omitted and the idle
-pill geometry collapses to zero while keeping all active Dynamic Island
-presentations intact. Never embeds or tracks any Apple binary or resource.
+Patches the 29 verified arm64e instructions in Apple's macOS 27.3 (26C62)
+MenuBarAgent binary for Scheme 2 on-demand Dynamic Island:
+  - Omits the idle black sensor shield (Group A)
+  - Collapses the inert primary pill in-place at top-center (midX, topY) with
+    zero size/radius and zero residual blur/shadow/keyline on idle & collapse
+    back to inert (Group B)
+  - Collapses the inert exclusion frame to (midX, y, 0, h) and skips
+    formUnion(inertFrame) when a primary pill is active (Groups C1 & C2)
+  - Emits canonical Optional<ExclusionArea>.none (0xff) when idle so the menu
+    bar spans full width with zero idle gap, while restoring dynamic exclusion
+    and smooth spacing compression only while Dynamic Island is active (Group D)
+
+Never embeds or tracks any Apple binary or resource.
 """
 
 from __future__ import annotations
@@ -66,46 +75,210 @@ class PatchSite:
     description: str
 
 
-# Verified against live 26C62 MenuBarAgent arm64e slice (8,095,072 bytes):
-# - 0x1B7BFC: inside OrderedDictionary builder (0x1001b7af4..0x1001b7ddc).
-#   After initializing empty OrderedDictionary at [x22] and carving pure stack
-#   allocas, jumps directly to epilogue 0x1001b7dc4 (sub sp, x29, #0x40; ...; retab)
-#   with zero ARC or stack leaks.
-# - 0x13A644..0x13A668: inside idle geometry builder around leaf struct init
-#   0x10021dfbc (which only reads v0 and x8, never x20). Zeroes idle pill CGSize
-#   and height/radius while re-anchoring the two subsequent x8 outputs directly
-#   off x19 (0x4d0 + 0xa0 = 0x570, 0x4d0 + 0x140 = 0x610) before 0x13a69c
-#   unconditionally reloads x20.
+# Verified against live 26C62 MenuBarAgent arm64e slice (8,095,072 bytes;
+# file_offset == vmaddr - 0x100000000):
+# - Group A (0x1B7BFC, 1 site): CenterHUDSensorCoveringViewComponent
+#   (0x1001b7af4..0x1001b7ddc). After initializing empty OrderedDictionary at
+#   [x22] and carving pure stack allocas, jumps directly to epilogue 0x1001b7dc4
+#   (zero ARC or stack leaks), omitting the idle black sensor shield entry.
+# - Group B (0x1FAB0C..0x1FAB64, 6 sites): CenterHUDInertPrimaryPill
+#   (0x1001fa940). Computes top-center (midX, topY) via anchor (0.5, 0.0) and
+#   writes containerSize=(0,0), containerPosition=(midX, topY),
+#   containerAnchorPoint=(0,0), containerCornerRadius=0.0,
+#   contentContainerSize=(0,0), contentContainerPosition=(0,0), leaving all 5
+#   callers NaN/div-by-0 free and active compact/expanded pills untouched.
+# - Group C1 (0x200C68..0x200C98, 13 sites): inertFrame leaf helper
+#   (0x100200c64..0x100200c9c; only 2 callers: 0x1001db838 & 0x1001fa9d0),
+#   preserving pacibsp/retab with zero SP delta. Returns (origX + 0.5*origW, y)
+#   and (0.0, h) while preserving the menuBar y/h override when [x8+0x860] == 1.
+# - Group C2 (0x1DB8F8..0x1DB8FC, 2 sites): CenterHUDExclusionAreaDeterminationComponent
+#   (0x1001db7bc). Stores primaryRect directly as currentFrame and skips
+#   MacSystemUI.Rect.formUnion(inertFrame) when a primary pill is active.
+# - Group D (0x41FA54..0x41FAB0, 7 sites): MenuBarSteadyStateLayoutComponent
+#   (0x10041fa38). Inlines the enum-tag test preserving currentFrame in q2/q3
+#   (d3 = currentFrame.size.width) and emits canonical Optional.none (0xff) when
+#   width <= 0.0 (eliminating the 40 pt -20 pt inset gap while idle) while
+#   preserving .expandable(inertFrame, currentFrame) (tag = 1) when active and
+#   keeping physical-notch fallback (0x10041fa68..0x10041faa0) intact.
 PATCH_SITES: tuple[PatchSite, ...] = (
+    # Group A — Omit idle black sensor shield (CenterHUDSensorCoveringViewComponent)
     PatchSite(
         offset=0x1B7BFC,
         original=0xB0002BA8,  # adrp x8, 1397
-        patched=0x14000072,   # b +0x1c8 -> 0x1001b7dc4 (epilogue)
-        description="omit idle black sensor shield entry from OrderedDictionary",
+        patched=0x14000072,   # b 0x1001b7dc4 (epilogue)
+        description="A: omit idle black sensor shield entry from OrderedDictionary",
+    ),
+    # Group B — Full inert primary pill vanish (CenterHUDInertPrimaryPill)
+    PatchSite(
+        offset=0x1FAB0C,
+        original=0x6F00E400,  # movi.2d v0, #0
+        patched=0x1E6C1000,   # fmov d0, #0.5
+        description="B: anchor inert pill position at top-center (0.5, 0.0)",
     ),
     PatchSite(
-        offset=0x13A644,
-        original=0x91134274,  # add x20, x19, #0x4d0
-        patched=0x4F00E400,   # movi.2d v0, #0
-        description="zero idle pill CGSize before leaf initializer",
+        offset=0x1FAB4C,
+        original=0xAD4093E2,  # ldp q2, q4, [sp, #0x10]
+        patched=0x3DC007E4,   # ldr q4, [sp, #0x10]
+        description="B: load top-center (midX, topY) into q4",
     ),
     PatchSite(
-        offset=0x13A650,
-        original=0x91028288,  # add x8, x20, #0xa0
-        patched=0x9115C268,   # add x8, x19, #0x570
-        description="re-anchor second geometry output pointer off x19",
+        offset=0x1FAB50,
+        original=0xAD000A64,  # stp q4, q2, [x19]
+        patched=0x6F00E402,   # movi.2d v2, #0
+        description="B: zero q2 = (0.0, 0.0) for inert pill size and radius",
     ),
     PatchSite(
-        offset=0x13A65C,
-        original=0x91050288,  # add x8, x20, #0x140
-        patched=0x91184268,   # add x8, x19, #0x610
-        description="re-anchor third geometry output pointer off x19",
+        offset=0x1FAB54,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0xAD001262,   # stp q2, q4, [x19]
+        description="B: store containerSize=(0,0) and containerPosition=(midX, topY)",
     ),
     PatchSite(
-        offset=0x13A668,
-        original=0xFD48CA60,  # ldr d0, [x19, #0x1190]
-        patched=0x4F00E400,   # movi.2d v0, #0
-        description="zero idle pill height/radius scalar",
+        offset=0x1FAB5C,
+        original=0xFD001A68,  # str d8, [x19, #0x30]
+        patched=0xFD001A62,   # str d2, [x19, #0x30]
+        description="B: store containerCornerRadius = 0.0",
+    ),
+    PatchSite(
+        offset=0x1FAB64,
+        original=0xAD020263,  # stp q3, q0, [x19, #0x40]
+        patched=0xAD020A62,   # stp q2, q2, [x19, #0x40]
+        description="B: store contentContainerSize=(0,0) and contentContainerPosition=(0,0)",
+    ),
+    # Group C1 — Collapse inertFrame to (midX, y, 0, h) (0x100200c64 leaf helper)
+    PatchSite(
+        offset=0x200C68,
+        original=0xA9BF7BFD,  # stp x29, x30, [sp, #-0x10]!
+        patched=0xAD438680,   # ldp q0, q1, [x20, #0x70]
+        description="C1: load base inertFrame (origin, size) into q0, q1",
+    ),
+    PatchSite(
+        offset=0x200C6C,
+        original=0x910003FD,  # mov x29, sp
+        patched=0xF9407A88,   # ldr x8, [x20, #0xf0]
+        description="C1: load menuBar override state pointer",
+    ),
+    PatchSite(
+        offset=0x200C70,
+        original=0xAD438680,  # ldp q0, q1, [x20, #0x70]
+        patched=0x39618108,   # ldrb w8, [x8, #0x860]
+        description="C1: load menuBar override flag",
+    ),
+    PatchSite(
+        offset=0x200C74,
+        original=0xF9407A88,  # ldr x8, [x20, #0xf0]
+        patched=0x7100051F,   # cmp w8, #0x1
+        description="C1: test menuBar override flag == 1",
+    ),
+    PatchSite(
+        offset=0x200C78,
+        original=0x39618108,  # ldrb w8, [x8, #0x860]
+        patched=0x540000A1,   # b.ne 0x100200c8c
+        description="C1: skip menuBar y/h override when flag != 1",
+    ),
+    PatchSite(
+        offset=0x200C7C,
+        original=0x7100051F,  # cmp w8, #0x1
+        patched=0xFD402E82,   # ldr d2, [x20, #0x58]
+        description="C1: load menuBar origin.y into d2",
+    ),
+    PatchSite(
+        offset=0x200C80,
+        original=0x540000C1,  # b.ne 0x100200c98
+        patched=0x6E180440,   # mov.d v0[1], v2[0]
+        description="C1: apply menuBar origin.y to inertFrame",
+    ),
+    PatchSite(
+        offset=0x200C84,
+        original=0x91016288,  # add x8, x20, #0x58
+        patched=0xFD403682,   # ldr d2, [x20, #0x68]
+        description="C1: load menuBar size.height into d2",
+    ),
+    PatchSite(
+        offset=0x200C88,
+        original=0x4D408500,  # ld1.d { v0 }[1], [x8]
+        patched=0x6E180441,   # mov.d v1[1], v2[0]
+        description="C1: apply menuBar size.height to inertFrame",
+    ),
+    PatchSite(
+        offset=0x200C8C,
+        original=0x9101A288,  # add x8, x20, #0x68
+        patched=0x1E6C1002,   # fmov d2, #0.5
+        description="C1: set v2 = (0.5, 0.0) for midX calculation",
+    ),
+    PatchSite(
+        offset=0x200C90,
+        original=0x4D408501,  # ld1.d { v1 }[1], [x8]
+        patched=0x4E62CC20,   # fmla.2d v0, v1, v2
+        description="C1: compute inertFrame origin = (origX + 0.5*origW, y)",
+    ),
+    PatchSite(
+        offset=0x200C94,
+        original=0x940EED73,  # bl 0x1005bc260
+        patched=0x4E081FE1,   # mov.d v1[0], xzr
+        description="C1: collapse inertFrame size.width to 0.0 -> (0.0, h)",
+    ),
+    PatchSite(
+        offset=0x200C98,
+        original=0xA8C17BFD,  # ldp x29, x30, [sp], #0x10
+        patched=0xD503201F,   # nop
+        description="C1: pad leaf helper before unchanged retab",
+    ),
+    # Group C2 — Skip formUnion(inertFrame) when primary active (CenterHUDExclusionAreaDeterminationComponent)
+    PatchSite(
+        offset=0x1DB8F8,
+        original=0xAD790BA3,  # ldp q3, q2, [x29, #-0xe0]
+        patched=0xAD3807A0,   # stp q0, q1, [x29, #-0x100]
+        description="C2: store active primaryRect directly as currentFrame",
+    ),
+    PatchSite(
+        offset=0x1DB8FC,
+        original=0xAD3A0FA2,  # stp q2, q3, [x29, #-0xc0]
+        patched=0x14000005,   # b 0x1001db910
+        description="C2: bypass formUnion(inertFrame) and jump to adjunct check",
+    ),
+    # Group D — Emit Optional<ExclusionArea>.none (0xff) when idle (MenuBarSteadyStateLayoutComponent)
+    PatchSite(
+        offset=0x41FA54,
+        original=0xAD410400,  # ldp q0, q1, [x0, #0x20]
+        patched=0xAD410C02,   # ldp q2, q3, [x0, #0x20]
+        description="D: load currentFrame into q2 (origin) and q3 (size; d3=width)",
+    ),
+    PatchSite(
+        offset=0x41FA58,
+        original=0xAD0F8261,  # stp q1, q0, [x19, #0x1f0]
+        patched=0xAD0F8A63,   # stp q3, q2, [x19, #0x1f0]
+        description="D: preserve mirror spill of currentFrame from q3, q2",
+    ),
+    PatchSite(
+        offset=0x41FA5C,
+        original=0x97FF788E,  # bl 0x1003fdc94
+        patched=0x3941A008,   # ldrb w8, [x0, #0x68]
+        description="D: inline exclusion state tag load without clobbering q0..q3",
+    ),
+    PatchSite(
+        offset=0x41FA60,
+        original=0x7100041F,  # cmp w0, #0x1
+        patched=0x7103F91F,   # cmp w8, #0xfe
+        description="D: compare exclusion tag against 0xfe preserving notch fallback",
+    ),
+    PatchSite(
+        offset=0x41FAA8,
+        original=0xAD508261,  # ldp q1, q0, [x19, #0x210]
+        patched=0x1E602068,   # fcmp d3, #0.0
+        description="D: test currentFrame.size.width > 0.0",
+    ),
+    PatchSite(
+        offset=0x41FAAC,
+        original=0xAD4F8A63,  # ldp q3, q2, [x19, #0x1f0]
+        patched=0x540000EC,   # b.gt 0x10041fac8
+        description="D: keep .expandable exclusion (tag=1) when active width > 0.0",
+    ),
+    PatchSite(
+        offset=0x41FAB0,
+        original=0x14000006,  # b 0x10041fac8
+        patched=0xD503201F,   # nop (fall through to Optional.none 0xff)
+        description="D: fall through to canonical Optional.none (0xff) when idle",
     ),
 )
 
@@ -164,7 +337,7 @@ def extract_arm64e_slice(data: bytes) -> tuple[bytes, str]:
 
 
 def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
-    """Validate all 5 original 26C62 instructions and return patched arm64e bytes."""
+    """Validate all 29 original 26C62 instructions and return patched arm64e bytes."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError(
@@ -194,7 +367,7 @@ def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
 
 
 def verify_patched_instructions(arm64e_bytes: bytes) -> None:
-    """Confirm all 5 patched instructions are present at their exact offsets."""
+    """Confirm all 29 patched instructions are present at their exact offsets."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError("patched arm64e slice truncated")
@@ -506,6 +679,7 @@ def build_bundle(source_app: Path, output_dir: Path) -> dict:
 
         manifest = {
             "bundle_id": BUNDLE_ID,
+            "patch_version": 2,
             "arch": "arm64e",
             "input_container": container_kind,
             "input_sha256": orig_sha256,

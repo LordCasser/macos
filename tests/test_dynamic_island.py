@@ -36,7 +36,7 @@ XNU_PATCHLIST_CANDIDATES = (
 )
 
 
-def _make_synthetic_arm64e(size: int = 0x1C0000, *, subtype: int = 2, patched: bool = False) -> bytearray:
+def _make_synthetic_arm64e(size: int = 0x420000, *, subtype: int = 2, patched: bool = False) -> bytearray:
     buf = bytearray(size)
     # 64-bit little-endian Mach-O header (MH_EXECUTE, arm64e, 0 load commands)
     struct.pack_into("<6I", buf, 0, di.MH_MAGIC_64, di.CPU_TYPE_ARM64, 0x80000000 | subtype, 2, 0, 0)
@@ -134,7 +134,7 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 self.assertEqual(len(patched), len(arm64e))
                 di.verify_patched_instructions(patched)
 
-                # Only the exact 5 * 4 = 20 bytes changed.
+                # Only bytes within the exact 29 patch sites changed.
                 changed_offsets = [i for i, (a, b) in enumerate(zip(arm64e, patched)) if a != b]
                 expected_ranges = {off + k for s in di.PATCH_SITES for off in (s.offset,) for k in range(4)}
                 self.assertTrue(set(changed_offsets) <= expected_ranges)
@@ -143,6 +143,22 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 # Re-patching an already-patched binary must fail cleanly.
                 with self.assertRaisesRegex(ValueError, "already patched"):
                     di.patch_arm64e_binary(patched)
+
+    def test_v2_patch_table_invariants(self):
+        self.assertEqual(len(di.PATCH_SITES), 29)
+        offsets = [s.offset for s in di.PATCH_SITES]
+        self.assertEqual(len(offsets), len(set(offsets)))
+        for s in di.PATCH_SITES:
+            self.assertEqual(s.offset % 4, 0)
+            self.assertNotEqual(s.original, s.patched)
+
+        # Superseded v1 sites must be absent; all 5 v2 groups must be present.
+        offset_set = set(offsets)
+        for v1_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668):
+            self.assertNotIn(v1_off, offset_set)
+        for required in (0x1B7BFC, 0x1FAB0C, 0x1FAB64, 0x200C68, 0x200C98, 0x1DB8F8, 0x41FA54, 0x41FAB0):
+            self.assertIn(required, offset_set)
+        self.assertEqual(di.MIN_ARM64E_OFFSET, 0x41FAB4)
 
     def test_rejects_arm64e_x1_only_or_opcode_mismatch(self):
         x1_only = bytes(_make_synthetic_arm64e(subtype=12))
@@ -156,8 +172,14 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(bad))
 
+        # Partially patched input (e.g. v1 binary with only Group A matching v2 patched) must fail as opcode mismatch.
+        partial = _make_synthetic_arm64e(subtype=2)
+        struct.pack_into("<I", partial, di.PATCH_SITES[0].offset, di.PATCH_SITES[0].patched)
+        with self.assertRaisesRegex(ValueError, "opcode mismatch"):
+            di.patch_arm64e_binary(bytes(partial))
+
         with self.assertRaisesRegex(ValueError, "too small"):
-            di.patch_arm64e_binary(bytes(_make_synthetic_arm64e(size=0x1000)))
+            di.patch_arm64e_binary(bytes(_make_synthetic_arm64e(size=0x1C0000)))
 
     def test_parse_codesign_superblob(self):
         macho = _make_synthetic_arm64e(size=0x20000)
