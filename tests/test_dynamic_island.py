@@ -134,7 +134,7 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 self.assertEqual(len(patched), len(arm64e))
                 di.verify_patched_instructions(patched)
 
-                # Only bytes within the exact 54 patch sites changed.
+                # Only bytes within the exact 64 patch sites changed.
                 changed_offsets = [i for i, (a, b) in enumerate(zip(arm64e, patched)) if a != b]
                 expected_ranges = {off + k for s in di.PATCH_SITES for off in (s.offset,) for k in range(4)}
                 self.assertTrue(set(changed_offsets) <= expected_ranges)
@@ -144,9 +144,9 @@ class TestDynamicIslandPatcher(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "already patched"):
                     di.patch_arm64e_binary(patched)
 
-    def test_v3_patch_table_invariants(self):
-        self.assertEqual(di.PATCH_VERSION, 3)
-        self.assertEqual(len(di.PATCH_SITES), 54)
+    def test_v4_patch_table_invariants(self):
+        self.assertEqual(di.PATCH_VERSION, 4)
+        self.assertEqual(len(di.PATCH_SITES), 64)
         offsets = [s.offset for s in di.PATCH_SITES]
         self.assertEqual(len(offsets), len(set(offsets)))
         self.assertEqual(offsets, sorted(offsets))
@@ -154,27 +154,33 @@ class TestDynamicIslandPatcher(unittest.TestCase):
             self.assertEqual(s.offset % 4, 0)
             self.assertNotEqual(s.original, s.patched)
 
-        # Superseded v1 sites and reverted v2 site (0x41FAB0) must be absent.
+        # Superseded v1/v2/v3 sites (0x1FAB5C restored to stock cornerRadius=0.0,
+        # 0x41FAB0 kept stock b, 0x200ACC kept stock fcsel, 0x3234AC untouched) must be absent.
         by_offset = {s.offset: s for s in di.PATCH_SITES}
-        for obsolete_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668, 0x41FAB0):
+        for obsolete_off in (0x13A644, 0x13A650, 0x13A65C, 0x13A668, 0x1FAB5C, 0x200ACC, 0x3234AC, 0x41FAB0):
             self.assertNotIn(obsolete_off, by_offset)
 
-        # All 8 v3 groups (A=1, B=6, C1=13, C2=2, C3=1, D=10, E=7, F=14) must be present.
+        # All 10 v4 groups (A=1, B=6, C1=13, C2=2, C3=1, D=10, E=7, F=14, G=6, H=4) must be present.
         group_counts: dict[str, int] = {}
         for s in di.PATCH_SITES:
             grp = s.description.split(":", 1)[0]
             group_counts[grp] = group_counts.get(grp, 0) + 1
         self.assertEqual(
             group_counts,
-            {"A": 1, "B": 6, "C1": 13, "C2": 2, "C3": 1, "D": 10, "E": 7, "F": 14},
+            {"A": 1, "B": 6, "C1": 13, "C2": 2, "C3": 1, "D": 10, "E": 7, "F": 14, "G": 6, "H": 4},
         )
-        # Spot-check v3 key semantic updates: capsule corner radius, .zones(1) phase,
-        # .fixed(tag=0) Group D, mitosisContainer.isHidden (E), softwareView opacity (F).
-        self.assertEqual(by_offset[0x1FAB5C].patched, 0xFD001A6C)  # str d12, [x19, #0x30]
-        self.assertEqual(by_offset[0x1DA484].patched, 0xD503201F)  # nop
-        self.assertEqual(by_offset[0x41FAA4].patched, 0x52800009)  # mov w9, #0x0 (.fixed)
-        self.assertEqual(by_offset[0x1A89F4].patched, 0x3915C909)  # strb w9, [x8, #0x572]
-        self.assertEqual(by_offset[0x1B8C24].patched, 0x94101C2B)  # bl 0x1005bfcd0 (memcpy)
+        # Spot-check v4 key updates: Group G GainMap/EDR elimination, Group B non-zero
+        # contentContainerSize=(4,4), Group H non-singular scale floor >= 0.125.
+        self.assertEqual(by_offset[0x005E78].patched, 0x14000012)  # b 0x100005ec0
+        self.assertEqual(by_offset[0x005F34].patched, 0x14000012)  # b 0x100005f7c
+        self.assertEqual(by_offset[0x1B8F10].patched, 0xD503201F)  # nop (skip gainMapView updater)
+        self.assertEqual(by_offset[0x1FAB60].patched, 0x6F00F603)  # fmov.2d v3, #4.0
+        self.assertEqual(by_offset[0x1FAB64].patched, 0xAD020A63)  # stp q3, q2, [x19, #0x40]
+        self.assertEqual(by_offset[0x200ABC].patched, 0x1E681002)  # fmov d2, #0.125
+        self.assertEqual(by_offset[0x200AC0].patched, 0x1E626908)  # fmaxnm d8, d8, d2
+        self.assertEqual(by_offset[0x202FB8].patched, 0x52800000)  # mov w0, #0 (supportsGainMap=false)
+        self.assertEqual(by_offset[0x202FBC].patched, 0xD65F03C0)  # ret
+        self.assertEqual(by_offset[0x26B39C].patched, 0x1E6E1000)  # fmov d0, #1.0 (max headroom)
         self.assertEqual(di.MIN_ARM64E_OFFSET, 0x41FAB0)
 
     def test_rejects_arm64e_x1_only_or_opcode_mismatch(self):
@@ -189,10 +195,10 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(bad))
 
-        # Partially patched input (e.g. v2 binary with 0x1FAB5C=0xFD001A62) must fail as opcode mismatch.
+        # Partially patched input (e.g. v3 binary with 0x1FAB64=0xAD020A62) must fail as opcode mismatch.
         partial = _make_synthetic_arm64e(subtype=2)
         struct.pack_into("<I", partial, 0x1B7BFC, 0x14000072)
-        struct.pack_into("<I", partial, 0x1FAB5C, 0xFD001A62)
+        struct.pack_into("<I", partial, 0x1FAB64, 0xAD020A62)
         with self.assertRaisesRegex(ValueError, "opcode mismatch"):
             di.patch_arm64e_binary(bytes(partial))
 
@@ -248,7 +254,7 @@ class TestDynamicIslandPatcher(unittest.TestCase):
         self.assertTrue(info["has_der_entitlements"])
         self.assertEqual(info["flags"], di.CS_ADHOC)
 
-    def test_build_bundle_manifest_v3(self):
+    def test_build_bundle_manifest_v4(self):
         arm64e = bytes(_make_synthetic_arm64e(subtype=2))
         cd_payload = bytearray(64)
         struct.pack_into(">II", cd_payload, 0, di.CSMAGIC_CODEDIRECTORY, len(cd_payload))
@@ -332,14 +338,14 @@ class TestDynamicIslandPatcher(unittest.TestCase):
             ):
                 manifest = di.build_bundle(src_app, out_dir)
 
-            self.assertEqual(manifest["patch_version"], 3)
+            self.assertEqual(manifest["patch_version"], 4)
             self.assertEqual(manifest["cdhash"], expected_cdhash)
-            self.assertEqual(len(manifest["patch_sites"]), 54)
+            self.assertEqual(len(manifest["patch_sites"]), 64)
             manifest_offs = [int(s["offset"], 16) for s in manifest["patch_sites"]]
             self.assertEqual(manifest_offs, sorted(manifest_offs))
             saved = json.loads((out_dir / di.MANIFEST_NAME).read_text())
-            self.assertEqual(saved["patch_version"], 3)
-            self.assertEqual(len(saved["patch_sites"]), 54)
+            self.assertEqual(saved["patch_version"], 4)
+            self.assertEqual(len(saved["patch_sites"]), 64)
 
 
 class TestDynamicIslandTrustCache(unittest.TestCase):
