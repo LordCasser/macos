@@ -31,7 +31,7 @@ def base():
     return s
 
 
-def stage(out: Path) -> Path:
+def stage(out: Path, *, avc=False) -> Path:
     root=out/"vt"
     root.mkdir(parents=True,exist_ok=True)
     for name in ("QcomIrisSession.h","QcomIrisDevice.h","QcomIrisCore.h"):
@@ -46,6 +46,8 @@ def stage(out: Path) -> Path:
     for name in ("VtWire.h","VtHost.cpp","VtParavirt.cpp","IrisMedia.h","IrisMedia.cpp"):
         (root/name).write_text(kit("kernel/"+name))
     sp.run(["git","apply","--no-index","--whitespace=error",str(ROOT/"board/gaokun3/patches/iris/vt-host.patch")],cwd=root,check=True)
+    if avc:
+        sp.run(["git","apply","--no-index","--whitespace=error",str(ROOT/"board/gaokun3/patches/iris/vt-avc.patch")],cwd=root,check=True)
     # The board selects the offered formats after firmware bring-up or
     # explicit frame tests. No Gen2 or encoder fallback.
     host=(root/"VtHost.cpp").read_text()

@@ -171,7 +171,16 @@ static std::atomic<unsigned> reconfigured{0}, resizedPools{0};
 static void testCloseAndCapabilities() {
     constexpr uint32_t h264=0x34363248, hevc=0x43564548;
     uint32_t id=0;
+#ifdef GK3_IRIS_AVC
+    CHECK(iris_media_devices()==2 && iris_media_is_up(1) && !iris_media_is_up(2));
+    uint32_t avc=0;
+    CHECK(iris_media_open(1,&avc)==0 && avc);
+    uint32_t unsupported[52]={9,0,1280,720,hevc};
+    CHECK(iris_media_ioctl(1,avc,5,unsupported,sizeof(unsupported),sizeof(unsupported))==22);
+    CHECK(iris_media_close(1,avc)==0);
+#else
     CHECK(iris_media_devices()==1 && !iris_media_is_up(1));
+#endif
     CHECK(iris_media_open(0,&id)==0 && id);
     auto sizes=[&](uint32_t format,bool supported) {
         uint32_t v[11]={0,format};
@@ -267,11 +276,17 @@ static void fwProcess(qcom_iris_session *s,FwSession &fw) {
         emitPicture(s,out,b.timestamp,!b.data_size,fw.decodedFrames++==0);
     }
 }
+#ifdef GK3_IRIS_AVC
+#include "iris_vt_encoder_mock.inc"
+#endif
 static void fwHandleCmd(const void *msg,uint32_t n) {
     const uint32_t *p=(const uint32_t *)msg;
     CHECK(n>=12 && n==p[0] && !(n&3));
     auto *s=findCoreSession(p[2]);CHECK(s);
     FwSession &fw=gFwSessions[p[2]];
+#ifdef GK3_IRIS_AVC
+    if (s->encoder) { fwAvc(s,fw,p,n);return; }
+#endif
     switch(p[1]) {
         case HFI_CMD_SYS_SESSION_INIT:
             CHECK(p[3]==HFI_SESSION_TYPE_DEC);

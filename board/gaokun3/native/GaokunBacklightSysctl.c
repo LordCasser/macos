@@ -162,6 +162,31 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_probe, CTLTYPE_INT | CTLFLAG_RW | CTLF
             NULL, 0, gaokun_video_probe_sysctl, "I",
             "Write 1 to run strictly read-only SC8280XP VPU2 V1 hardware snapshot");
 
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+extern int gaokun_video_arp_try(unsigned);
+static int gaokun_video_arp_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    int value=0,changed=0;
+    const int error=sysctl_io_number(req,value,sizeof value,&value,&changed);
+    if (error || !changed) return error;
+    if (value<1 || value>5) return EINVAL;
+    return gaokun_video_arp_try((unsigned)value)==0 ? 0 : EIO;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_video_arp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_video_arp_sysctl, "I", "Iris trial (1 ownership, 2 read-only CB15 survey, 3 quiescent map after survey, 4 empty H.264 encoder, 5 synthetic frame)");
+extern unsigned gaokun_avc_fixture(const uint8_t **);
+static int gaokun_avc_sample_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    const uint8_t *bytes = NULL;
+    unsigned length = gaokun_avc_fixture(&bytes);
+    if (!length || !bytes || length>16384) return ENOENT;
+    return SYSCTL_OUT(req,bytes,length);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_avc_sample, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_avc_sample_sysctl, "S", "Completed synthetic AVC frame only");
+#endif
 extern int gaokun_video_power_now(unsigned);
 static int gaokun_video_power_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -191,6 +216,18 @@ SYSCTL_PROC(_kern, OID_AUTO, gaokun_vt_boot, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_
             NULL, 0, gaokun_vt_boot_sysctl, "I",
             "Iris auto startup: 0 inactive, 1 starting, 2 registered, negative error.");
 
+#ifdef GK3_IRIS_AVC
+extern int gaokun_avc_info_read(char *,size_t);
+static int gaokun_avc_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    char text[320];
+    const int n=gaokun_avc_info_read(text,sizeof(text));
+    return gaokun_snapshot_out(req,text,sizeof(text),n);
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_avc_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, gaokun_avc_info_sysctl, "A", "Aggregate AVC encoder counts, no user data");
+#endif
 extern int gaokun_vt_info_read(char *,size_t);
 static int gaokun_vt_info_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

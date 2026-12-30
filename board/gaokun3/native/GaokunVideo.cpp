@@ -78,13 +78,28 @@ struct VideoWindows {
 // GCC branches. Stage 3 runs one VPU2 power cycle. Stage 4 exercises
 // the UC mapping while the processor is held in reset. 5 and 6 require
 // successful teardown of the previous stage in the same boot.
-int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr) {
+int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+               ,gaokun::video::cp::Job *picture=nullptr
+#endif
+               ) {
     static bool uncertain;
     static unsigned proven = 3;
     if (uncertain) return -1;
     // Each codec fixture depends on the two-session proof, never on
     // another bitstream. Never repower an active decoder without a domain.
     static bool streamed;
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+    // Private operation only. Reuse the complete, non-streaming stage 6
+    // power path. Never register the probe as decoder readiness.
+    if (picture && (stage!=7 || startup || !picture->cpu || picture->index>=gaokun::video::cp::maxJobs ||
+         (!picture->index ? (streamed || proven!=6) : (!streamed || proven!=7)))) return -2;
+    const bool encoderProbe=stage==18;
+    if (encoderProbe) {
+        if (startup || proven!=6 || streamed) return -2;
+        stage=6;
+    }
+#endif
     // Stage 6 includes the same domain checks and firmware handshake as
     // stages 4 and 5. Enter it directly only from the one-shot boot worker.
     if (startup ? (stage!=6 || streamed) :
@@ -96,6 +111,10 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr) {
     SmmuAudit smmu{};
     Snapshot snap{};
     DmaReport dma{};
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+    dma.boot.encoderProbe=encoderProbe;
+    dma.boot.picture=picture;
+#endif
     FirmwareSurvey survey{};
     gVideoTtbrValid = false;
     gaokun::MediaLease routes(gaokun::mediaRoutes);
@@ -170,6 +189,13 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr) {
     if (!dma.boot.canRelease() || !trial.finish(io) || win.failed || dma.pinned) uncertain = true;
     if (uncertain && thermalHold) *thermalHold=false;
     if (!result && uncertain) result = -110;
+#if GK3_IRIS_VT
+    if (stage==runtime::serviceStage && result==-EIO && !uncertain && trial.restored &&
+        dma.released && !dma.pinned && !dma.gfsr && !(dma.fsr&kContextFaults) &&
+        dma.boot.canRelease() && dma.boot.hwOff && dma.boot.restored &&
+        !(dma.boot.fwFault&kContextFaults) && !dma.boot.fwResult && !dma.boot.error)
+        runtime::confirmColdShutdown();
+#endif
     if (startup && !result && (!trial.restored || !readyForVideoHost(dma))) result=-269;
     if (!result && stage>proven) proven = stage;
 #if GK3_IRIS_VT
@@ -208,6 +234,16 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr) {
         if (add<=0 || cursor+size_t(add)>=sizeof(gVideoRow)) return -112;
         n+=add;
     }
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+    if (encoderProbe || picture) {
+        const auto cursor=size_t(n)+size_t(m);
+        const int add=snprintf(gVideoRow+cursor,sizeof(gVideoRow)-cursor,
+                               " probe=%s opened=%u closed=%u dbgq=%u/%u",picture?"enc-picture":"enc-avc",
+                               b.encoderOpened,b.encoderClosed,b.debugSize,b.debugWords);
+        if (add<=0 || cursor+size_t(add)>=sizeof(gVideoRow)) return -112;
+        n+=add;
+    }
+#endif
     const int extra = survey.format(gVideoRow+n+m,sizeof(gVideoRow)-size_t(n+m),smmu);
     if (extra < 0) return -114;
     gVideoTtbr = survey.ttbr;
@@ -315,6 +351,72 @@ int gaokun::video::runtime::cycle(bool &thermalHold) {
 }
 #endif
 
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+namespace gaokun::video {bool publishFixture(unsigned); void withdrawFixture();}
+extern "C" int gaokun_arp_exercise(char *,size_t,unsigned);
+extern "C" int gaokun_video_arp_try(unsigned mode);
+extern "C" int gaokun_video_arp_try(unsigned mode) {
+    using namespace gaokun::video;
+    static bool consumed,surveyed,mapped,admitted;
+    static unsigned completed;
+    if (mode<1 || mode>5) return -1;
+    if (__atomic_exchange_n(&gVideoBusy,true,__ATOMIC_ACQUIRE)) return -1;
+    int result=-1;
+    // Run only on the isolated, explicitly selected diagnostic boot.
+    // A SCM retry can exceed the VT worker's one second lock budget.
+    // Do not compete with a published or pending VT service for gVideoBusy.
+    unsigned autoVt=0, child=0;
+    const bool allowed=mode==5 ? (admitted && completed<cp::maxJobs) : mode==4 ? (mapped && gManualPower) :
+        (!consumed && !gManualPower && (mode!=3 || surveyed));
+    surveyed=false;
+    if (allowed && !runtime::published() && gaokun_vt_boot_read()==0 &&
+        !PE_parse_boot_argn("gk-vt",&autoVt,sizeof(autoVt)) &&
+        PE_parse_boot_argn("gk-vfw",&child,sizeof(child)) && child==1) {
+        SmmuAudit smmu{};
+        {
+            gaokun::MediaLease routes(gaokun::mediaRoutes);
+            gaokun::ReadBus gr;
+            auditSmmu(gr,smmu);
+        }
+        if (firmwareRoute(smmu) && !smmu.arp.hits && !smmu.arpUsed && smmu.arpAttr==kFault &&
+            !smmu.videoUsed && smmu.videoAttr==kFault && !smmu.fwNested) {
+            consumed=mode!=2;
+            gVideoTtbrValid=false;
+            if (mode==5) {
+                admitted=false;
+                withdrawFixture();
+                cp::Job job{};
+                job.index=completed;
+                gVideoRow[0]=0;
+                result=cp::withGrant(job,[](cp::Job &work){return testClocks(7,false,nullptr,&work);});
+                const size_t cursor=strnlen(gVideoRow,sizeof(gVideoRow));
+                if (cursor<sizeof(gVideoRow)) {
+                    const auto &b=job.bank;
+                    const int n=snprintf(gVideoRow+cursor,sizeof(gVideoRow)-cursor,
+                        " avcrc=%d grant=%x return=%x holdcp=%x cb=%u/%u seen=%u links=%u cpr=%u fsr15=%x",
+                        result,job.grants,job.returned,job.held,b.step,b.code,b.seen,b.attached,
+                        unsigned(b.restored),b.fsr);
+                    if (n<=0 || size_t(n)>=sizeof(gVideoRow)-cursor) result=-337;
+                }
+                if (!result) {
+                    if (!job.bank.restored || !job.drained || job.held || !publishFixture(completed)) result=-338;
+                    else {++completed;admitted=completed<cp::maxJobs;}
+                }
+            } else if (mode==4) {
+                mapped=false;
+                result=testClocks(18);
+                admitted=!result;
+            } else {
+                result=gaokun_arp_exercise(gVideoRow,sizeof gVideoRow,mode);
+                surveyed=mode==2 && !result;
+                mapped=mode==3 && !result;
+            }
+        }
+    }
+    __atomic_store_n(&gVideoBusy,false,__ATOMIC_RELEASE);
+    return result;
+}
+#endif
 extern "C" void gaokun_video_probe(void);
 extern "C" int gaokun_video_probe_now(unsigned stage);
 extern "C" int gaokun_video_info_read(char *, size_t, int);

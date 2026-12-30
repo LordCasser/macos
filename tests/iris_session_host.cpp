@@ -41,7 +41,7 @@ struct Fixture {
         f.ack=0;
         switch (cmd[1]) {
         case HFI_CMD_SYS_SESSION_INIT:
-            assert(cmd[3]==2);
+            assert(cmd[3]==(f.s.encoder ? 1u : 2u));
             f.ack=HFI_MSG_SYS_SESSION_INIT;break;
         case HFI_CMD_SESSION_LOAD_RESOURCES:f.ack=HFI_MSG_SESSION_LOAD_RESOURCES;break;
         case HFI_CMD_SESSION_START:f.ack=HFI_MSG_SESSION_START;break;
@@ -52,7 +52,12 @@ struct Fixture {
         case HFI_CMD_SESSION_RELEASE_BUFFERS:
             assert(size==36 && cmd[6]==1);
             f.ack=HFI_MSG_SESSION_RELEASE_BUFFERS;f.value=cmd[8];break;
-        case HFI_CMD_SESSION_SET_BUFFERS: assert(cmd[3]==5 || cmd[3]==6 || cmd[3]==7);break;
+        case HFI_CMD_SESSION_SET_BUFFERS:
+            if (f.s.encoder) {
+                if (cmd[3]==4) assert(cmd[4]==204800 && cmd[8]==0x01000000);
+                else assert((cmd[3]==6 || cmd[3]==7 || cmd[3]==8) && cmd[8]>=0x26000000);
+            } else assert(cmd[3]==5 || cmd[3]==6 || cmd[3]==7);
+            break;
         case HFI_CMD_SESSION_SET_PROPERTY:
         case HFI_CMD_SESSION_EMPTY_BUFFER:
         case HFI_CMD_SESSION_FILL_BUFFER:
@@ -151,7 +156,62 @@ struct Fixture {
     }
 };
 static Fixture fixture;
+#ifdef GK3_IRIS_AVC
+#include "GaokunAvcLive.h"
+static void avcTest() {
+    for (unsigned w:{512u,1280u,1920u,2560u,1600u}) {
+        Fixture f;
+        const unsigned height=w==1280?720:w==1920?1080:w==2560?1600:w==1600?2560:256;
+        f.init();
+        auto *s=&f.s;
+        s->encoder=true;
+        assert(!qcom_iris_session_open(s));
+        const auto stride=(w+127u)&~127u,rows=(height+31u)&~31u;
+        assert(qcom_iris_encoder_set_format(s,w,height,stride+128,rows,30)<0);
+        assert(!qcom_iris_encoder_set_format(s,w,height,stride,rows,30));
+        assert(!qcom_iris_encoder_set_color_range(s,false));
+        assert(!qcom_iris_session_set_cap(s,QcomIrisCapGopSize,30));
+        assert(qcom_iris_session_set_cap(s,QcomIrisCapBFrame,1)<0);
+        assert(!qcom_iris_encoder_start_input(s) && f.count==3);
+        assert(!qcom_iris_encoder_start_output(s));
+        assert(s->g1.encRaw>=stride*rows*3/2 && s->g1.encCapacity>=4096);
+        assert(!qcom_iris_encoder_request_sync_frame(s));
+        assert(!qcom_iris_session_queue_output(s,0,0x40000000,s->g1.encCapacity));
+        assert(qcom_iris_session_queue_input(s,0,0x42000000,s->g1.encRaw,0,1,99,0)<0);
+        assert(!qcom_iris_session_queue_input(s,0,0x42000000,s->g1.encRaw,0,stride*rows*3/2,99,0));
+        hfi_msg_session_empty_buffer_done_pkt in{};
+        in.packet_buffer=0x42000000;
+        uint32_t hdr[]={sizeof(in),HFI_MSG_SESSION_EMPTY_BUFFER,f.id};
+        memcpy(&in,hdr,sizeof(hdr));
+        assert(!gk_iris_reply(s,&in,sizeof(in)) && f.returned==1);
+        hfi_msg_session_fbd_compressed_pkt out{};
+        hdr[0]=sizeof(out);hdr[1]=HFI_MSG_SESSION_FILL_BUFFER;
+        memcpy(&out,hdr,sizeof(hdr));
+        out.packet_buffer=0x40000000;out.alloc_len=s->g1.encCapacity;
+        out.filled_len=715;out.time_stamp_lo=99;out.flags=0x20;
+        assert(!gk_iris_reply(s,&out,sizeof(out)) && f.pics==1);
+        assert(f.last.timestamp==99 && f.last.data_size==715 && f.last.keyframe);
+        assert(!qcom_iris_session_queue_output(s,2,0x44000000,s->g1.encCapacity));
+        assert(!qcom_iris_encoder_drain(s));
+        out.packet_buffer=0x44000000;out.output_tag=2;out.filled_len=0;out.flags=1;
+        assert(!gk_iris_reply(s,&out,sizeof(out)) && f.last.last);
+        assert(!qcom_iris_encoder_resume(s));
+        const bool inputFirst=w==1920;
+        assert(!qcom_iris_session_stop(s,inputFirst) && !qcom_iris_session_stop(s,!inputFirst));
+        assert(s->state==QcomIrisInit);
+        assert(!qcom_iris_session_close(s) && f.free==f.count && !gk_avc_stats[GkAvcSlots]);
+    }
+    Fixture bad;
+    bad.init(QcomIrisCodecHevc);bad.s.encoder=true;
+    assert(qcom_iris_session_open(&bad.s)<0);
+    puts("PASS Gen1 AVC session, format, queue, drain, stop, ARP and HEVC refusal");
+}
+#endif
 int main() {
+#ifdef GK3_IRIS_AVC
+    avcTest();
+#endif
+
     auto &f=fixture;
     for (bool ten:{false,true}) {
         f={};f.exercise(ten);
@@ -177,7 +237,11 @@ int main() {
     assert(f.sequence(0x40004) && !f.changed);
     assert(!qcom_iris_session_close(&f.s) && f.count==f.free);
     f={}; f.init(QcomIrisCodecAv1);assert(qcom_iris_session_open(&f.s) && !f.sent);
+#ifdef GK3_IRIS_AVC
+    f={};f.init(QcomIrisCodecVp9);f.s.encoder=true;assert(qcom_iris_session_open(&f.s) && !f.sent);
+#else
     f={}; f.init();f.s.encoder=true;assert(qcom_iris_session_open(&f.s) && !f.sent);
+#endif
     f={}; f.start();
     assert(f.sequence(0,384,0) && !f.stream.supported);
     assert(!qcom_iris_session_close(&f.s) && f.count==f.free);

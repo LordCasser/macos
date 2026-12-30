@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if (defined(GK3_IRIS_ARP_TRIAL) || defined(GK3_IRIS_AVC)) && GK3_IRIS_VT
+#include "iris/GaokunVideoCpReport.h"
+#endif
 namespace gaokun::video {
 struct FirmwareDomain;
 struct VideoShutdown;
@@ -22,6 +25,11 @@ struct DecodeReport {
     uint32_t pc=0, mode=0, matches=0, copied=0, timeout=0, qrd=0, qwr=0, ctl=0, line=0;
 };
 struct BootReport {
+#if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
+    cp::Job *picture=nullptr;
+    bool encoderProbe=false;
+    unsigned encoderOpened=0,encoderClosed=0,debugSize=0,debugWords=0;
+#endif
     unsigned debugEnabled=0, debugInvalid=0, debugType=0, debugHints=0, sfrHints=0;
     DecodeReport dec{};
     // Explicitly select the sc8280xp-el2-board video-firmware child.

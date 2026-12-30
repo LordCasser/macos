@@ -17,5 +17,10 @@ int cycle(bool &thermalHold);
 int map(IOMemoryDescriptor *,uint64_t,uint64_t,uint32_t *);
 int unmap(uint32_t,uint64_t);
 bool reclaim();
+void confirmColdShutdown();
+#ifdef GK3_IRIS_AVC
+bool mayEncode();
+bool closeEncoderAfterReset(bool stopped);
+#endif
 }
 }

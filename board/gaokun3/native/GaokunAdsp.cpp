@@ -548,10 +548,10 @@ int surveyPlaybackRoute() {
     gaokun::ReadBus bus;
     gaokun::MediaLease routes(gaokun::mediaRoutes);
     SmmuAudit first{},second{};
-    auditSmmu(bus,first,&audioRoute,{routes.first(),routes.second()});
+    auditSmmu(bus,first,&audioRoute,mediaSlots(routes));
     if (!first.ok || !globalPolicy(first.cr0)) return -EIO;
     const auto saved=audioRoute;
-    auditSmmu(bus,second,&audioRoute,{routes.first(),routes.second()});
+    auditSmmu(bus,second,&audioRoute,mediaSlots(routes));
     routeStable=second.ok && first.cr0==second.cr0 && saved.same(audioRoute);
     return routeStable ? 0 : -EAGAIN;
 }

@@ -115,6 +115,7 @@ template<class F> void until(F done) {
 }
 namespace gaokun::video::runtime {
 static std::atomic<int> nextStart{0};
+static bool proveShutdown=false;
 static std::atomic<unsigned> starts{0};
 int cycle(bool &thermalHold) {
     ++starts;
@@ -140,6 +141,7 @@ int cycle(bool &thermalHold) {
         result=pump(chip);
     }
     assert(reclaim());
+    if (proveShutdown) confirmColdShutdown();
     ++reclaimed;
     return result;
 }
@@ -161,6 +163,37 @@ int main(int argc, char **argv) {
     using namespace gaokun::video::runtime;
     using namespace gaokun::video;
     assert(!published() && !QcomIrisDeviceReady());
+    if (argc>1 && (!strcmp(argv[1],"flush") || !strcmp(argv[1],"no-proof"))) {
+        proveShutdown=!strcmp(argv[1],"flush");
+        assert(!publishAtBoot(false));
+        auto *lock=QcomIrisDeviceLock();
+        auto *core=QcomIrisDeviceCore();
+        IOLockLock(lock);
+        assert(!qcom_iris_core_get(core));
+        gk_iris_quarantine(nullptr,HFI_MSG_SESSION_FLUSH);
+        assert(!QcomIrisDeviceReady());
+        until([]{return !owner.running && !owner.winding;});
+        assert(owner.fault==HFI_MSG_SESSION_FLUSH);
+        if (proveShutdown) {
+            assert(QcomIrisDeviceReady() && qcom_iris_core_get(core)==-EAGAIN);
+            owner.retryAt=0;
+            assert(qcom_iris_core_get(core)==-EAGAIN); // existing usage
+            qcom_iris_core_put(core);
+            qcom_iris_session prev{};
+            core->sessions[0]=&prev;
+            assert(qcom_iris_core_get(core)==-EAGAIN);
+            core->sessions[0]=nullptr;
+            assert(!qcom_iris_core_get(core) && !owner.fault && owner.flushRestarts==1);
+            qcom_iris_core_put(core);
+            until([]{return !owner.running && !owner.winding;});
+        } else {
+            qcom_iris_core_put(core);
+            assert(!QcomIrisDeviceReady() && qcom_iris_core_get(core)==-ENODEV);
+        }
+        IOLockUnlock(lock);
+        puts("PASS lost FLUSH rearm only after cold teardown, no clients and no leases");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"thermal")) {
         constexpr int missing=gaokun::thermal::kInvalidDeciC;
         static_assert(!canStartVideo(0xfe,500,true,490,0) && !canStartVideo(0xff,0,true,490,0));

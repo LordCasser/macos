@@ -1,6 +1,6 @@
-# Gaokun3 视频硬解
+# Gaokun3 视频硬解和 H.264 实验编码
 
-SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。默认内核保留诊断接口。编码关闭，ARP 域保持原状。
+SC8280XP 的 Iris VPU2 已在 macOS 27.3（26C62）通过 H.264、HEVC Main 和 Main10 真机验收。VP9 Profile 0 和 Profile 2 需要额外开启[启动参数](#vp9-硬解)。使用 `--iris-vt` 构建，在目标启动项追加 `gk-vfw=1 gk-vt=1` 即可由内核自动注册 VideoToolbox 服务。仅使用 `--iris-vt` 时编码关闭，ARP 域保持原状。系统级 H.264 编码需要另加 [`--iris-avc`](#videotoolbox-编码实验)。
 
 ## 真机结果
 
@@ -154,12 +154,98 @@ sudo sh tools/iris_vt_start.sh all
 
 阶段 13–15 按 H.264、Main、Main10 顺序，检查 `sessions=3 verified=12 exact=1 matches=f rebind=2 hwmode=f`。资格位依次为 1、2、4，同一格式后续失败会被撤销。每种格式重复三次通过后才手动执行 `sudo sysctl -w kern.gaokun_video_power=16`。H.264 是必选项。HEVC 要求两个位深都通过。
 
-## 编码准备
+## VideoToolbox 编码实验
 
-**当前仍仅注册解码器**。不要仅打开 `QCOM_IRIS_ENABLE_ENCODER`。同机 [Linux Iris](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_buffer.c) 的编码器把 ARP 单独映射至 [CP non-pixel 域](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c)，和普通图像缓冲分开。阶段 1 在 SMMU 巡检通过时额外查询 `mpassign`。1 表示固件声明支持内存归属切换，0 表示未声明，-1 表示查询失败。查询不转移页面，不证明实际转移可行。
+仅面向 SC8280XP、26C62 和仓库锁定的 Iris 固件。保留一个可用的日用内核和独立恢复项。实验构建沿用 `gk-vfw=1 gk-vt=1`。`--iris-avc` 与合成样本专用的 `--iris-arp-check` 互斥。后者不向应用提供编码接口。构建方法如下。
+
+```sh
+python3 -B tests/check_iris.py
+python3 -B tests/iris_vt_suite.py --avc --tsan
+python3 -B tools/build_kernel.py --iris-vt --iris-avc
+```
+
+硬件路径只注册 H.264。IrisMedia 和 VtHost 沿用固定版本的 [QcomIris](https://github.com/UniXNU/QcomIris)，板级会话使用 [Linux Gen1](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c) 的报文和缓冲计算。通过应用自己的 IOSurface 客户端交接 NV12 到驱动的对齐缓冲区。固件编码采用 CB101，ARP 单独绑定 CB15 的 0x2a04 和 0x2e04。当前仅支持一个活跃的编码器，输入范围在同一会话内保持不变，不使用 B 帧。关闭时必须确认固件 END。丢失确认后，只有在复位和总线排空成功时才由工作线程回收。有未完成的 DMA 则保留到重启。
+
+### 应用验收
+
+在 Mac 上构建[独立客户端](../../tests/gaokun_vt_encode.m)，再复制可执行文件到已启动编码内核的平板。
+
+```sh
+xcrun clang -arch arm64 -mmacosx-version-min=13.0 -O2 -fobjc-arc \
+    -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+    tests/gaokun_vt_encode.m -o gaokun-vt-encode
+codesign -f -s - gaokun-vt-encode
+```
+
+独立测试会生成会移动的灰阶条。测试期间避免其他程序同时编码，以免并入全局计数。先看 `kern.gaokun_avc_info`，再执行下列命令。首次测试用 `video`，全范围另用 `full`。末尾可选参数是强制 IDR 的帧序号，从 0 开始计。
+
+```sh
+sysctl -n kern.gaokun_avc_info
+./gaokun-vt-encode 1280 720 60 video 12 >sample.h264 2>sample.log
+sleep 2
+sysctl -n kern.gaokun_avc_info kern.gaokun_vt_info >>sample.log
+```
+
+必须核对客户端退出状态并在 Mac 上执行 `python3 -B tests/verify_iris_vt_avc.py sample.h264 sample.log --force 12`。没有强制关键帧时省略 `--force 12`。验证器比对码流量化范围、关键帧位置与固件命令计数。客户端强制硬件、按原始时间戳校验回调，用 AVCC 样本拼成 Annex B。验证器用 FFmpeg 软件解码后按顺序核对灰阶，检查输出帧数和编码器专属计数。`hardware=1` 但 `submitted=0` 表示仍未送入固件，不能作为成功。退出后 `sessions` 两边应相同、`arp=0`，最后一个视频会话结束后 `maps=0 bytes=0`。码流为有损输出，像素允许小幅误差。
+
+### 实机与主机证据
+
+- `d725de99` 通过 `420v` 的 512×256、1280×720、1920×1080、2560×1600 和 1600×2560 真机测试，最长单次 180 帧。独立的 PianoVideo 客户端以 `--props none` 测出 8 帧编码、回解通过。该版本仍有 `420f` 初始化、应用属性和强制关键帧的问题。经端口交接成功的查找也会抬高 `hosterr`。
+- 内核 SHA-256 前缀 `99748d25` 在 26C62 真机上按首帧选择量化范围。1280×720 的 `420v` 和 `420f` 各 60 帧，分别在第 12 和 18 帧请求 IDR。两个码流的范围与关键帧位置均经软件回解核对。系统传入的属性名为 `EncoderForceKeyframe`，兼容 `ForceKeyFrame`。`keys` 三项依次统计带帧选项的请求、识别的强制关键帧请求、成功提交的 HFI 同步帧命令。
+- 同一版另测 1280×720 连续 180 帧、1920×1080 和 2560×1600 各 60 帧、1600×2560 共 30 帧。PianoVideo 独立客户端 `--props app --force-idr 18 --require-hw` 硬编和回解均为 90/90，`keymiss=0`，部分非必需属性仍不支持。AVAssetWriter 写出 1920×1080、30 fps、90 帧的 H.264 MP4，独立软解顺序正常。随后 H.264、HEVC Main、Main10、VP9 Profile 0 和 2 分别通过 90 帧硬解，逐帧核对 PTS 及可见平面哈希。静置后 `maps=0 bytes=0 hosterr=0 sessionerr=0`。
+- 修订版内核 `c0dba94b` 将单路限制提前到会话准备阶段，统一帧率上限为 120，调整间隔时同时遵守帧数和时长限制。常规六组码流与 `99748d25` 逐字节一致。PianoVideo、AVAssetWriter 与上述五种硬解回归再次通过。另用 720p 全范围及 1080p 视频范围各编码 900 帧，期间各启动一次 VP9 硬解。1080p 运行时确认两个会话重叠，编码与解码计数都在增长。
+- 第二路强制硬件编码在第一路占用时创建返回 `-12903`，诊断计数新增一次 `hosterr=1 hoststage=91/16`（设备忙），第一路 1080p 的 900 帧通过回解。随后同样的 512×256 请求单独运行，30 帧通过。最终 `sessions=32/32 maps=0 bytes=0 fault=0 sessionerr=0 arp=0`，其中 `arp` 由编码专用计数器提供。
+- 编码输出缓存同步失败时停止当前会话收帧并返回错误，故障槽不再交给固件。CB15 与 CB101 的保留槽由各自的有效位计数，ADSP 与 SLPI 复查时校验对应槽号、SID 和路由。主机模拟覆盖四个槽位的 16 种保留组合、同步失败回调、两种停流顺序与资源回收。未在实机主动触发硬件故障。
+- 上述应用均输入合成图像，尚未验证屏幕共享会选择此编码器。HEVC 编码和长期多程序负载不在本轮验收范围内。
+- 硬件解码服务曾出现 `fault=221006`。只有确认本次 FLUSH 应答丢失、原会话清空、硬件与 DMA 全部关闭且冷却时间已过后才允许新请求重试。没有停机证据或遇到其他硬件故障时仍拒绝重启视频核心。
+
+## 独立内核诊断记录
+
+**以下试验使用独立诊断内核**。不要仅打开 `QCOM_IRIS_ENABLE_ENCODER`。同机 [Linux Iris](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_buffer.c) 的编码器把 ARP 单独映射至 [CP non-pixel 域](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c)，和普通图像缓冲分开。阶段 1 在 SMMU 巡检通过时额外查询 `mpassign`。1 表示固件声明支持内存归属切换，0 表示未声明，-1 表示查询失败。查询不转移页面，不证明实际转移可行。
 
 - `python3 -B tests/check_iris.py` 包含[编码回归](../../tests/video_encode_host.c)。[适配脚本](../../tools/_lib/iris_encode.py)在独立临时目录提取锁定版本的 Gen1 报文、缓冲大小计算和 Linux ARP 回收逻辑。SCM、地址翻译和槽分配由主机模拟。覆盖可见尺寸与对齐尺寸、NV12 两个平面、时间戳、单会话与 8 个槽、映射失败及页面归还失败。单独运行可用 `python3 -B tools/_lib/iris_encode.py`。
-- 下一步先验证页表和 ARP 的归属、独立映射与回收。归还失败的页面不能重新分配。确认安全后，才进行单帧 H.264、短序列及编码后回解，再接入 QcomIris 的 VideoToolbox 编码宿主。主机报文校验不计入硬编通过数。
+- 专用实验内核已验证同机 Linux 的 CB15 独立映射、失效与退出恢复。不能把 ARP 借道 CB101。归还失败的页面不能重新分配。下列记录依次覆盖基础权限、空会话、单帧和多帧回解。
+
+### 仅供本地实验的内存归属检查
+
+`8fe99a10` 在平板上做了一次独立测试。新分配 16 KiB 的空白页模拟页表，另一块 208 KiB 空白内存模拟按 16 KiB 页粒度向上对齐的 ARP 工作区。`grant=6 back=6 hold=0 bridge=1/1` 表示两种权限申请与归还都成功，共享桥已删除，没有隔离残留。前后 `fsr=0`，CB15 与两路视频流路由不变。本次没有启动编码、建立 CB15 映射或开启全局共享桥。
+
+仅在专门的临时内核上，构建时同时传 `--iris-vt --iris-arp-check`，启动参数仅保留视频项 `gk-vfw=1`，移除 `gk-vt` 和 `gk-vp9`。进入桌面应为 `kern.gaokun_vt_boot=0`。先将下次启动恢复为已验证的日用内核。下列命令限 root 和独立实验内核。每次命令后立即读取 `sysctl -n kern.gaokun_video_info`，其他视频探测会覆盖上一行。
+
+- 只查权限时用 `sysctl -w kern.gaokun_video_arp=1`。同次启动不再执行映射试验。
+- 做完整映射试验时先用 `sysctl -w kern.gaokun_video_arp=2` 只读检查 CB15，再用 `sysctl -w kern.gaokun_video_arp=3` 做一次挂接和撤销。两次检查之间原寄存器、翻译状态或路由发生变化时停止。原 TTBR 可能非零，只作为不透明值保存和回读，不能用来访问内存。没有获得两路 SID 的独占权时拒绝写入。
+- `76666eee` 真机读到 `cb=8/0 seen=52/52 attached=2 restored=1`，`grant=6 back=6 hold=0 bridge=1/1`。只映射 208 KiB 的私有工作区，SID 为 `0x2a04` 和 `0x2e04`。退出后 161 个槽仍空闲，CB15 的 CBAR 恢复到 `0x20000`，全局无故障。同一次启动再测阶段 4、5、6、13，三次 H.264 解码会话共校验 12 帧。此测试未执行编码 DMA。
+- 试验中发现切换到 64 位翻译格式后，FSR 的 [FORMAT 位](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/iommu/arm/arm-smmu/arm-smmu.h#L201-L224) 可读成 `0x400`。清理时仅忽略格式位 10 和 9，故障或未知位仍保留资源直至重启。
+
+### H.264 空编码会话
+
+实验内核 `764437e2` 在 CB15 映射及撤销通过后，依次完成阶段 4、5、6。`kern.gaokun_video_arp=4` 使用相同的时钟、电源及固件域检查，重新验证两个解码会话，再单独发送 Gen1 AVC 编码会话 INIT 和 END。真机得到 `probe=enc-avc opened=1 closed=1 pos=31/31 msg=20007 err=0`，`off=1 rel=1 pin=0 gf=0`。随后阶段 13、14、15 各校验 12 帧。要求应答中的会话编号与命令匹配，拒绝旧的解码会话回复。
+
+这一步对应同机 Linux 的 [session_open](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_vb2.c#L136)。尚未执行 STREAMON，没有提交 ARP 或图像，没有产出码流。系统仍只发布解码能力。
+
+### 单帧硬编回解（历史测试）
+
+`4e992f78` 在独立启动中通过映射、阶段 4–6 和空会话后，将 `kern.gaokun_video_arp` 设为 5。它生成 512×256 NV12 灰阶图，普通工作区走 CB101，ARP 的 204800 字节独立走 CB15，且只在固件域就绪后挂接。结束时先确认 VPU 停止和 NoC 排空，再拆映射、还原寄存器和归还内存。任何一步失败均不提供输出。
+
+实测 `in=1 out=2 pic=1 filled=251 eos=1 pts=41000`。两个非空缓冲包含参数集和一帧 IDR。通过 `sudo sysctl -b kern.gaokun_avc_sample > bars.h264` 取出这个固定图样的输出，再在 Mac 用 `python3 -B tests/verify_iris_avc.py --frames 1 bars.h264` 独立软解。八条灰阶平均值在 24 到 220.03 之间，Y 均方根误差 0.231，UV 为 0。退出后 `grant=6 return=6 holdcp=0 cpr=1`，空闲槽回到 161 个。三种解码回归各 12 帧通过。
+
+实验内核曾因固件调试记录长度 123 字节、写索引仅推进 30 个字而中断。编码实验只对底层已丢到已知写指针的诊断记录限次容错，命令、回复、无进度和索引范围仍严格检查。该内核未注册系统编码服务。
+
+### 四帧硬编与重复开关
+
+`8a49d2ac` 使用 `4506fc6` 日用代码和本地 Iris 实验分支构建。`kern.gaokun_video_arp=5` 在独立内核上生成 4 张逐帧移动的 512×256 NV12 灰阶图。每次打开和关闭都独立上下电，同次开机最多成功 3 轮。每轮只向 root 提供已通过清理检查的固定图样码流。单份上限 16 KiB，超过直接失败。功能未接入 VideoToolbox，不接受应用传入的画面。
+
+1. 按上文使用独立实验内核，关闭 VT 自动启动、保留下次启动的日用版。执行 `kern.gaokun_video_arp=2`、`=3`，确认两条路由和 52 页映射通过且已清理。
+2. 按顺序运行 `kern.gaokun_video_power` 的 4、5、6 阶段，再写 `kern.gaokun_video_arp=4`。逐步确认 `result=0` 和资源回收，空会话需 `opened=1 closed=1`。
+3. 每轮执行 `sudo sysctl -w kern.gaokun_video_arp=5` 后读取 `sysctl -n kern.gaokun_video_info`。要求 `in=4 pic=4 matches=f eos=1`、`avcrc=0 grant=6 return=6 holdcp=0 cpr=1` 以及 `off=1 gf=0 rel=1 pin=0`。任一项失败即终止，重启回日用版。
+4. 在下一轮前执行 `sudo sysctl -b kern.gaokun_avc_sample > bars.h264`，确认非空。将文件传到有 FFmpeg 的主机，运行 `python3 -B tests/verify_iris_avc.py --expect-ippp bars.h264` 核对实际帧类型、顺序与灰阶。所有轮次结束后重启回日用版。
+
+同机 Linux 的 [iris_set_intra_period](https://github.com/gaokun3/linux/blob/fc0dc32e1664ed38a7dc94921d571edeb8f6db72/drivers/media/platform/qcom/iris/iris_ctrls.c#L1488-L1524) 说明未设置 GOP 时固件会只输出 I 帧。实测默认四帧均为 I，923 字节。显式设为 29 个 P、无 B 帧后，连续 3 轮均为 IPPP，每轮 715 字节，SHA-256 相同。3 轮共 12 帧经独立软件回解，Y 均方根误差不超过 0.251，色度误差为 0。随后 3 种解码回归共 36 帧通过。上述结果不代表实际桌面内容的压缩率、长时间帧率或屏幕共享兼容性。
+
+
+
+
+`st=2` 是临时桥创建失败，3–6 依次是页表共享、工作区交出、工作区收回、页表收回，7 是删除桥，8 是 CB15 映射或回收失败。出于保守考虑，删除也要求两个返回值都为零。`hold` 位 0、1、2 分别对应控制页、页表、工作区。任一位为 1 都须保留相应页直到重启。`tests/check_iris.py` 用模拟固件验证请求布局与各阶段的失败回收。
 
 应用侧复用 [PianoVideo 的 vtenc-probe](https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/db63836ae7da5cd70731462f93905010d8fcd364/tooling/native/vtenc-probe.c)。在 Mac 上从该版本检出源码，执行以下命令。
 

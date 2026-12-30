@@ -15,7 +15,7 @@ import iris_decode
 import iris_vt
 
 
-def firmware_client():
+def firmware_client(avc=False):
     """Keep the pinned guest and simulated IOKit. Replace only Gen2 device traffic."""
     s = kit("tests/vthost_host.cpp")
     s = s.replace('#include "QcomIrisHfi.h"', '#include "GaokunIrisLive.h"\n#include "iris_hfi_gen1_defines.h"')
@@ -103,12 +103,81 @@ def firmware_client():
     if (offerHevc) CHECK(!publishAtBoot(offerVp9));
     else CHECK(!publish());''')
     s = edit(s, "#include <atomic>", "#include <atomic>\n#include <thread>\n#include <chrono>")
+    if avc:
+        s=encoder_guest(s,kit("tests/vthost_host.cpp"))
     return edit(s, "    CHECK(vt_host_available());", "    testCloseAndCapabilities();\n    CHECK(vt_host_available());")
 
 
-def run(work, *, tsan=False):
+def encoder_guest(client, upstream):
+    """Replay the real QcomIris guest writer over the Gen1 mock rings."""
+    start=upstream.index("static void testVtEncode(")
+    body=upstream[start:upstream.index("    /* Check firmware got aligned stride",start)]
+    body=body.replace("gNextLargeEnc = false;","").replace("CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>(\"com.unixnu.videoencoder.iris.hevc", "CHECK(!containsBytes(raw, reinterpret_cast<const uint8_t *>(\"com.unixnu.videoencoder.iris.hevc")
+    body=body.replace("uint32_t finishFourcc)","uint32_t finishFourcc, bool full)")
+    body+=upstream[upstream.index("    /* Create initial NV12 source surface",start):upstream.index("    /* Frame 1: IDR",start)].replace(
+        'isHevc ? cc("420f")', 'full ? cc("420f")').replace('cc(",prp")','cc(",fpr")')
+    body=edit(body,'prp.string("ForceKeyFrame")',
+              'prp.string(full?"ForceKeyFrame":"EncoderForceKeyframe")')
+    body+="""
+    if (testFault==5) {
+        sendEfrm(1,500,false);
+        g.waitCondition([&]{ return g.eemtCount>=1; });
+        CHECK(g.lastEemtErr==-12911 && testFailure && g.lastEemtSbuf.empty());
+        sendEfrmExpect(2,500,false,-12911);
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.size()==1 && gFwSessions.begin()->second.freeOutputs.size()==5);
+        IOLockUnlock(&gDeviceLock);
+    } else {
+    for (int fid=1;fid<=3;fid++) {
+        if (fid==2) {
+            sendEsetInt("MaxKeyFrameIntervalDuration",1);
+            sendEsetInt("MaxKeyFrameInterval",180);
+        }
+        sendEfrm(fid,500,fid==3);
+        g.waitCondition([&]{ return g.eemtCount >= (unsigned)fid; });
+        CHECK(!g.lastEemtErr && g.efdsCount==1);
+        CHECK(containsBytes(g.lastEemtSbuf,reinterpret_cast<const uint8_t *>("NotSync"),7)==(fid==2));
+    }
+    IOLockLock(&gDeviceLock);
+    CHECK(gFwSessions.size()==1);
+    const auto &fw=gFwSessions.begin()->second;
+    CHECK(fw.encoder && fw.sawGop==60 && fw.sawBitrate==8000000);
+    CHECK(fw.signalColorInfoCount==1 && fw.sawSignalColorInfo==unsigned(full));
+    CHECK(fw.syncFrameRequests==1 && fw.encodedFrames==3);
+    IOLockUnlock(&gDeviceLock);
+    }
+"""
+    finish=upstream[upstream.index("    /* Drain with efin",start):upstream.index("int main(void)",start)]
+    body+=finish.replace("&& err == 0);","&& err == (testFault==5 ? -12911 : 0));",1)
+    client=client.replace("int main(int argc",body+"int main(int argc")
+    client=client.replace("if (it->second.requirePort) return kIOReturnNotPermitted;",
+                          "if (it->second.requirePort) return id==500 ? kIOReturnBadArgument : kIOReturnNotPermitted;")
+    return edit(client,"    CHECK(g.host!=nullptr);","""
+    CHECK(g.host!=nullptr);
+    if (argc>1 && !strcmp(argv[1],"encode-sync-fail")) {
+        testFault=5;
+        testVtEncode(g,cc("avc1"),1280,720,cc("efin"),false);
+        vt_host_client_close(g.host);
+        CHECK(vt_host_errors==1 && vt_host_error_stage==88 && gk_avc_stats[GkAvcErrors]==1);
+        CHECK(gFwSessions.empty() && gIovaMap.empty() && !gk_avc_stats[GkAvcSlots]);
+        puts("PASS AVC CAPTURE sync failure, error callback, no requeue, teardown");
+        return 0;
+    }
+    if (argc>1 && !strcmp(argv[1],"encode")) {
+        testVtEncode(g,cc("avc1"),1280,720,cc("efin"),false);
+        testVtEncode(g,cc("avc1"),512,256,cc("ecfr"),true);
+        vt_host_client_close(g.host);
+        CHECK(gk_avc_stats[GkAvcSubmitted]==6 && gk_avc_stats[GkAvcCoded]==6 && !gk_avc_stats[GkAvcSlots]);
+        CHECK(gk_avc_stats[GkAvcOptions]==2 && gk_avc_stats[GkAvcForced]==2 && gk_avc_stats[GkAvcSync]==2);
+        CHECK(!vt_host_errors && gFwSessions.empty() && gIovaMap.empty());
+        puts("PASS end-to-end simulated VT AVC, both ranges, force keyframe, opaque port and clean close");
+        return 0;
+    }""")
+
+
+def run(work, *, tsan=False, avc=False):
     native = ROOT/"board/gaokun3/native"
-    vt = iris_vt.stage(work)
+    vt = iris_vt.stage(work,avc=avc)
     # Test the production vpcC parser in its own translation unit.
     with (vt/"VtHost.cpp").open("a") as out:
         out.write("""
@@ -122,6 +191,8 @@ bool testVp9Description(const uint8_t *data,uint32_t bytes) {
         p = vt/"stub"/name
         p.parent.mkdir(exist_ok=True, parents=True)
         stub = kit("tests/vt-stub/"+name)
+        if avc and name=="IOKit/IOLib.h":
+            stub+='\n#define kIOReturnNotReady ((IOReturn)0xe00002d8u)\n'
         if name == "IOKit/IOLocks.h":
             stub = edit(stub, 'static inline int IOLockSleep(IOLock *l, void *, int) {',
                         'extern "C" void observeIrisSleep();\nstatic inline int IOLockSleep(IOLock *l, void *, int) {\n    observeIrisSleep();')
@@ -136,7 +207,7 @@ class IOMemoryDescriptor {""")
         if (testFault && !testFailure) {
             const bool output = length >= 3*1024*1000 && offset==(1u<<20);
             const bool read = output && flushed>=length;
-            if ((testFault==1 && !offset && bytes<1024) ||
+            if (((testFault==1 || testFault==5) && !offset && bytes<1024) ||
                 (testFault==2 && read && !ownsBacking) ||
                 (testFault==3 && output && !ownsBacking && !read && testSyncedPicture) ||
                 (testFault==4 && read && ownsBacking)) {
@@ -178,7 +249,7 @@ struct PinnedDma {
 """)
     with (vt/"VtHost.cpp").open("a") as host:
         host.write('\n#include "iris_vt_lifecycle.inc"\n')
-    (vt/"client.cpp").write_text('extern "C" void gk_test_vt_lifecycle();\n'+firmware_client())
+    (vt/"client.cpp").write_text('extern "C" void gk_test_vt_lifecycle();\n'+firmware_client(avc))
     iris.common(work)
     iris.gen1(work)
     vcc_c = iris.clocks(work)
@@ -190,6 +261,11 @@ struct PinnedDma {
              "-Wno-unused-function", f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all",
              "-DQCOM_IRIS_HEAP_TABLES=1", "-I", vt/"stub", "-I", vt, "-I", native/"iris",
              "-I", work, "-I", native, "-I", ROOT/"tests"]
+    if avc:
+        import iris_encode
+        flags += ["-DGK3_IRIS_AVC=1", "-DGK3_IRIS_VT=1", "-DQCOM_IRIS_ENABLE_ENCODER=1"]
+        sources += iris_encode.picture(work/"iris-avc",live=True)
+        sources += [ROOT/"tests/iris_avc_stub.cpp"]
     objs = []
     for src in sources:
         obj = vt/(src.stem+".o")
@@ -203,10 +279,15 @@ struct PinnedDma {
         sp.run(["xcrun","clang++","-std=gnu++20",*flags,*files,*objs,"-pthread","-o",vt/name],check=True)
         if name=="runtime":
             sp.run([vt/name,"boot"],check=True,timeout=45)
+            for case in ("flush","no-proof"):
+                sp.run([vt/name,case],check=True,timeout=45)
             sp.run([vt/name,"thermal"],check=True,timeout=45)
             sp.run([vt/name,"rate-fault"],check=True,timeout=45)
             sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":
+            if avc:
+                for case in ("encode","encode-sync-fail"):
+                    sp.run([vt/name,case],check=True,timeout=45)
             for mode in ("avc-only","default","1","2","3","4"):
                 sp.run([vt/name,mode],check=True,timeout=45)
         sp.run([vt/name],check=True,timeout=45)
@@ -215,6 +296,7 @@ struct PinnedDma {
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tsan", action="store_true", help="run a separate ThreadSanitizer pass")
+    parser.add_argument("--avc",action="store_true")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT/".build") as tmp:
-        run(Path(tmp), tsan=opts.tsan)
+        run(Path(tmp), tsan=opts.tsan,avc=opts.avc)

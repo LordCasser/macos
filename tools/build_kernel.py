@@ -42,9 +42,17 @@ def main() -> None:
                     help="build a separate 26C62 AKS development candidate without deploying it")
     ap.add_argument("--assertions", action="store_true",
                     help="keep XNU MACH_ASSERT, proc_ref_debug, and IOASSERT enabled (diagnostic DEVELOPMENT build)")
+    ap.add_argument("--iris-arp-check", action="store_true",
+                    help="add a root-only one-shot memory ownership test")
+    ap.add_argument("--iris-avc", action="store_true",
+                    help="enable the experimental Gen1 H.264 VideoToolbox encoder")
     ap.add_argument("--dynamic-island", type=Path, default=None,
                     help="opt-in MenuBarAgent.module (or .build/dynamic-island dir) to append to DynamicIsland.trustcache")
     args = ap.parse_args()
+    if args.iris_avc and (not args.iris_vt or args.iris_arp_check):
+        ap.error("--iris-avc requires --iris-vt and excludes --iris-arp-check")
+    if args.iris_arp_check and not args.iris_vt:
+        ap.error("--iris-arp-check requires --iris-vt")
     if args.dynamic_island is not None:
         import dynamic_island as di
 
@@ -68,6 +76,10 @@ def main() -> None:
         dev_args = ["--variant", args.variant] if args.variant else []
         if args.iris_vt:
             dev_args.append("--iris-vt")
+        if args.iris_avc:
+            dev_args.append("--iris-avc")
+        if args.iris_arp_check:
+            dev_args.append("--iris-arp-check")
         if args.assertions:
             dev_args.append("--assertions")
         if args.system_keychain:

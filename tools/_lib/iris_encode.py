@@ -8,11 +8,11 @@ import iris_decode as dec
 from paths import ROOT
 
 
-def stage(out: Path) -> Path:
+def stage(out: Path, *, refresh=False) -> Path:
     # Do not touch the runtime decoder staging directory or its capability checks.
-    if out.exists():
+    if out.exists() and not refresh:
         raise ValueError("encoder fixture requires a fresh directory")
-    out.mkdir()
+    out.mkdir(exist_ok=refresh)
     calc, = dec.stage(out)
     root = out / "video-gen1"
     shim = root / "iris_instance.h"
@@ -85,3 +85,33 @@ if __name__ == "__main__":
 
     with tempfile.TemporaryDirectory() as td:
         check(Path(td) / "encoder")
+
+
+def picture(out: Path, *, live=False) -> list[Path]:
+    """Keep Gen1 encoder layout, C symbols and shims private to this trial."""
+    if out.name!="iris-avc" or out.is_symlink():
+        raise ValueError("invalid AVC staging directory")
+    calc = stage(out, refresh=True)
+    inc = out / "IrisEncoder.inc"
+    body = inc.read_text()
+    body += dec.function(dec.linux("iris_hfi_gen1_command.c"), "iris_hfi_gen1_session_drain")
+    if live:
+        body += dec.function(dec.linux("iris_ctrls.c"),"iris_h264_level_hfi")
+        venus = iris.source("gaokun3/linux","drivers/media/platform/qcom/venus/hfi_helper.h").decode()
+        idr, = re.findall(r"^#define\s+HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD\s+(0x\w+)", venus, re.M)
+        if int(idr,0)!=0x2006002:
+            raise ValueError("review Gen1 IDR period ABI")
+        body += "#define HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD " + idr + "\n"
+    inc.write_text(body)
+    src = ROOT/"board/gaokun3/native/iris"/("GaokunAvcLive.c" if live else "GaokunAvcPackets.c")
+    syms = set(re.findall(r"^(?:inline\s+)?(?:bool|u32|int|uint32_t|void|u64)\s+(\w+)\(",
+                          calc.read_text()+"\n"+(calc.parent/"IrisBuffers.inc").read_text(), re.M))
+    if not {"iris_vpu_buf_size","iris_get_buffer_size","qcom_iris_buffer_size","is_scaling_enabled"} <= syms:
+        raise ValueError("review encoder symbol namespace")
+    prefix = "".join(f"#define {name} gk_avc_{name}\n" for name in sorted(syms))
+    units = []
+    for inp, stem in [(calc, "IrisAvcBuffers"), (src, "IrisAvcPackets")]:
+        dest = inp.with_name(stem+".c") if inp==calc else out/(stem+".c")
+        dest.write_text("// SPDX-License-Identifier: GPL-2.0-only\n"+prefix+inp.read_text())
+        units.append(dest)
+    return units

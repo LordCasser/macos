@@ -2,11 +2,13 @@
 #pragma once
 
 namespace gaokun {
-// CB101's two video SIDs and CB103's Q6APM SID share the SMR allocator.
-// CB102 temporarily uses an existing SMR. No other slots are discounted.
+// CB101, CB15, CB103 and CB104 share the SMR allocator under one lease.
+// CB102 temporarily uses an existing SMR.
 struct MediaRoutes {
     bool busy=false;
     unsigned owned=0,first=~0u,second=~0u;
+    unsigned arpFirst=~0u,arpSecond=~0u;
+    bool videoRetained=false,arpRetained=false;
     struct Lease {
         MediaRoutes &state;
         explicit Lease(MediaRoutes &s):state(s) {lock();}
