@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """On-demand Dynamic Island builder and TrustCache v2 helpers for Gaokun3 (26C62).
 
-Patches the 74 verified arm64e instructions (zero code caves) in Apple's
-macOS 27.3 (26C62) MenuBarAgent binary for v5 on-demand Dynamic Island:
+Patches the 97 verified arm64e instructions (zero code caves) in Apple's
+macOS 27.3 (26C62) MenuBarAgent binary for v6 on-demand Dynamic Island:
   - Omits the idle black sensor shield (Group A)
   - Collapses the inert primary pill in-place to a non-singular 8x8 capsule
     (R=4.0) centered at (midX-4, topY) with contentContainerSize=(8,8),
     avoiding both R=0 sharp-box artifacts, 2R>h vesica-piscis pinching, and
     0/W singular affine transforms (Group B)
-  - Collapses the inert exclusion frame to (midX, y, 0, h), skips
-    formUnion(inertFrame) when active, and keeps CenterHUD exclusion phase in
-    .zones(1) across transient alerts and expanded Live Activities so live
-    exclusion geometry reaches MenuBarSteadyStateLayoutComponent (Groups C1-C3)
-  - Emits .fixed(currentFrame) (tag=0) when active so menu bar items compact
-    and push aside cleanly instead of overlapping, and emits canonical
-    Optional<ExclusionArea>.none (0xff) when idle (Group D)
+  - Collapses the inert exclusion frame to (midX, y, 0, h) (Group C1), routes
+    inert/NaN primaryRect (width <= 16.0) back to zero-width inertFrame while
+    storing active primaryRect (> 16.0) without formUnion(inertFrame) (Group C2),
+    and keeps CenterHUD exclusion phase in .zones(1) across transient alerts and
+    expanded Live Activities (Group C3)
+  - Emits .fixed(currentFrame) (tag=0) when active (width > 16.0) so menu bar
+    items compact and push aside cleanly, and emits canonical
+    Optional<ExclusionArea>.none (0xff) when tag==0xfe or width <= 16.0 or NaN
+    so the 8x8 inert target never creates a dead-center exclusion wall (Group D)
   - Hides mitosisContainer when !isMitosisEnabled (Group E) and animates
     softwareView opacity to (containerGeometry.size.width > 16.0) ? 1.0 : 0.0
     during ToInert using containerSpring (Group F) so the 8x8 inert target
@@ -23,15 +25,17 @@ macOS 27.3 (26C62) MenuBarAgent binary for v5 on-demand Dynamic Island:
     creation/updates, no-ops SkyLight GainMap window overrides, and clamps
     _kCAFilterInputMaxHeadroom to 1.0 (Group G) — eliminating both the unfaded
     CAGainMapLayer and EDR headroom 1.0<->1.2 screen flicker
-  - Clamps transition scale factors to >= 0.125 (NaN-safe) so ToInert/FromInert
-    never produce singular 0x0 affine transforms (Group H)
+  - Clamps transition scale factors to >= 0.125 (NaN-safe) (Group H) and
+    replaces all 6 hardcoded singular (a=0, b=0, c=0, d=1) Compact/Minimal
+    FromInert/ToInert zone-model affines with non-singular a=0.125 (det >= 0.125,
+    exact tx=ty=0) so CGAffineTransformInvert never logs a singular matrix (Group L)
   - Forces CenterHUDSettlingPlan onto Apple's own sensorCovering==nil .direct
     fast path (Group I) and routes SteadyStateToInert / TakeoverToInert through
     InertPrimaryPill instead of 57.8x33 sensorCoveringRect (Group J),
     eliminating the ~152 ms opaque overshoot-avoidance Keyframe 0 box
   - Critically damps Settings.disappearToInertSpring (dampingRatio 0.75 -> 1.0,
     preserving response=0.3843 s) so ToInert converges monotonically with
-    0.000% undershoot and zero CGAffineTransformInvert singular matrices (Group K)
+    0.000% undershoot (Group K)
 
 Never embeds or tracks any Apple binary or resource.
 """
@@ -85,7 +89,7 @@ TRUSTCACHE_V2_VERSION = 2
 TRUSTCACHE_V2_HEADER_BYTES = 24
 TRUSTCACHE_V2_ENTRY_BYTES = 24
 TRUSTCACHE_V2_ENTRY_TAIL = bytes((CS_HASHTYPE_SHA256, 0, 0, 0))
-PATCH_VERSION = 5
+PATCH_VERSION = 6
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,7 @@ class PatchSite:
 
 
 # Verified against live 26C62 MenuBarAgent arm64e slice (8,095,072 bytes;
-# file_offset == vmaddr - 0x100000000; 74 sites strictly sorted by offset,
+# file_offset == vmaddr - 0x100000000; 97 sites strictly sorted by offset,
 # zero code caves):
 # - Group G (0x005E78, 0x005F34, 0x1B8F10, 0x202FB8..0x202FBC, 0x26B39C; 6 sites):
 #   GainMap & EDR Headroom Elimination. Forces LayoutContext.supportsGainMap = false
@@ -112,6 +116,11 @@ class PatchSite:
 #   NOPs b.ne so CenterHUDSettlingPlan takes Apple's own sensorCovering==nil
 #   .direct fast path (0x10009fbd0 -> 0x1000a0650), eliminating the .phased
 #   overshoot-avoidance Keyframe 0 (~57.8x33 pt @ y=8 pt for ~152 ms).
+# - Group L (L1..L6: 0x12A75C..0x13E684; 18 sites): Non-singular Compact & Minimal
+#   FromInert/ToInert zone-model affines (all 6 callers of DecomposedTransform.init
+#   that hardcoded singular a=0, b=0, c=0, d=1). Collapses 2-insn zero+mov into
+#   1-insn fmov d2, d0 to free a slot, loads fmov d4, #0.125, and stores q4 into
+#   (a, b) only (keeping c=0, d=1, tx=ty=0 exact; det >= 0.125 > 0).
 # - Group E (0x1A89E4..0x1A8AB8, 7 sites): CenterHUDMultiZoneMitosisBackgroundViewsComponent
 #   (0x1001a8800). Reuses dead QA debugBackgroundVisualization branch
 #   (0x1A89E8..0x1A89F8) inside existing swift_beginAccess to set
@@ -131,9 +140,11 @@ class PatchSite:
 #   (0x1001da484). NOPs tbz w28, #0x0 so phase stays .zones(1) across
 #   transient alerts and expanded Live Activities (preserving balanced
 #   assignWithTake/endAccess/Phase destroy at 0x1001da564).
-# - Group C2 (0x1DB8F8..0x1DB8FC, 2 sites): CenterHUDExclusionAreaDeterminationComponent
-#   (0x1001db7bc). Stores primaryRect directly as currentFrame and skips
-#   MacSystemUI.Rect.formUnion(inertFrame) when a primary pill is active.
+# - Group C2 (0x1DB8F8..0x1DB90C, 6 sites): CenterHUDExclusionAreaDeterminationComponent
+#   (0x1001db7bc). Compares primaryRect.size.width against 16.0; when inert/NaN
+#   (<= 16.0, e.g. v5/v6 8x8 capsule), reloads zero-width inertFrame from
+#   [x29, #-0xe0]; when active (> 16.0), stores primaryRect directly as
+#   currentFrame without formUnion(inertFrame).
 # - Group B (0x1FAB08..0x1FAB64, 9 sites; 0x1FAB54/0x1FAB58/0x1FAB5C kept stock):
 #   CenterHUDInertPrimaryPill (0x1001fa940). Sets containerCornerRadius=4.0
 #   (exact 8x8 capsule: never R=0 sharp box, never 2R>h vesica-piscis),
@@ -152,13 +163,13 @@ class PatchSite:
 #   (0x100200c64..0x100200c9c; only 2 callers: 0x1001db838 & 0x1001fa9d0),
 #   preserving pacibsp/retab with zero SP delta. Returns (origX + 0.5*origW, y)
 #   and (0.0, h) while preserving the menuBar y/h override when [x8+0x860] == 1.
-# - Group D (0x41FA4C..0x41FAAC, 10 sites; 0x41FAB0 unchanged 0x14000006):
+# - Group D (0x41FA4C..0x41FA68, 0x41FAA4..0x41FAAC; 11 sites; 0x41FAB0 unchanged):
 #   MenuBarSteadyStateLayoutComponent (0x10041fa38). Loads currentFrame into
-#   q0/q1 (d1=width), preserves physical-notch fallback on tag 0xfe, branches
-#   to canonical Optional.none (0xff) when width <= 0.0 or NaN (b.le), and
-#   emits .fixed(currentFrame) (tag=0, v2=v3=0) when active so
-#   canCompactLeadingSpacing and CompactForSingleItemAfterExclusionAreaPass
-#   push menu bar items cleanly without overlap.
+#   q0/q1 (d1=width), routes tag==0xfe OR width <= 16.0 OR NaN directly to
+#   canonical Optional.none (0xff) (never consulting physical-notch fallback on
+#   flat-bezel gaokun3 and never creating an idle exclusion wall from the 8x8
+#   inert pill), and emits .fixed(currentFrame) (tag=0, v2=v3=0) when active
+#   (> 16.0) so menu bar items compact and push aside cleanly.
 # - Group K (0x591C94..0x591C98; 2 sites): Settings.init (0x100591c94).
 #   Critically damps Settings.disappearToInertSpring ([Settings+0x210]) from
 #   dampingRatio=0.75 to 1.0 (keeping response=0.3843 s intact), eliminating
@@ -183,6 +194,121 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         original=0x540000A1,  # b.ne 0x10009fbe0
         patched=0xD503201F,   # nop
         description="I: force CenterHUDSettlingPlan onto .direct fast path (eliminates .phased Keyframe 0)",
+    ),
+    # Group L — Non-singular scaleX=0.125, scaleY=1.0 (exact tx=ty=0) in Compact/Minimal FromInert & ToInert
+    # L1: CenterHUDPrimaryCompactFromInertZoneModelComponent (leading)
+    PatchSite(
+        offset=0x12A75C,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0x1E604002,   # fmov d2, d0
+        description="L: L1 fmov d2, d0 (copy v0[0]->v2[0] & zero v2[1], freeing slot)",
+    ),
+    PatchSite(
+        offset=0x12A760,
+        original=0x6E080402,  # mov.d v2[0], v0[0]
+        patched=0x1E681004,   # fmov d4, #0.125
+        description="L: L1 fmov d4, #0.125 (v4=(0.125, 0.0) non-singular (a,b))",
+    ),
+    PatchSite(
+        offset=0x12A76C,
+        original=0x3D82B263,  # str q3, [x19, #0xac0]
+        patched=0x3D82B264,   # str q4, [x19, #0xac0]
+        description="L: L1 str q4, [x19, #0xac0] (a=0.125, b=0; keep tx=ty=0)",
+    ),
+    # L2: CenterHUDPrimaryCompactFromInertZoneModelComponent (trailing)
+    PatchSite(
+        offset=0x12A994,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0x1E604002,   # fmov d2, d0
+        description="L: L2 fmov d2, d0 (copy v0[0]->v2[0] & zero v2[1], freeing slot)",
+    ),
+    PatchSite(
+        offset=0x12A998,
+        original=0x6E080402,  # mov.d v2[0], v0[0]
+        patched=0x1E681004,   # fmov d4, #0.125
+        description="L: L2 fmov d4, #0.125 (v4=(0.125, 0.0) non-singular (a,b))",
+    ),
+    PatchSite(
+        offset=0x12A99C,
+        original=0x3D82B263,  # str q3, [x19, #0xac0]
+        patched=0x3D82B264,   # str q4, [x19, #0xac0]
+        description="L: L2 str q4, [x19, #0xac0] (a=0.125, b=0; keep tx=ty=0)",
+    ),
+    # L3: CenterHUDPrimaryCompactToInertZoneModelComponent (leading)
+    PatchSite(
+        offset=0x12D7DC,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0x1E604002,   # fmov d2, d0
+        description="L: L3 fmov d2, d0 (copy v0[0]->v2[0] & zero v2[1], freeing slot)",
+    ),
+    PatchSite(
+        offset=0x12D7E0,
+        original=0x6E080402,  # mov.d v2[0], v0[0]
+        patched=0x1E681004,   # fmov d4, #0.125
+        description="L: L3 fmov d4, #0.125 (v4=(0.125, 0.0) non-singular (a,b))",
+    ),
+    PatchSite(
+        offset=0x12D7EC,
+        original=0xAD190663,  # stp q3, q1, [x19, #0x320]
+        patched=0xAD190664,   # stp q4, q1, [x19, #0x320]
+        description="L: L3 stp q4, q1, [x19, #0x320] (a=0.125, b=0, c=0, d=1; tx=ty=0)",
+    ),
+    # L4: CenterHUDPrimaryCompactToInertZoneModelComponent (trailing)
+    PatchSite(
+        offset=0x12DB2C,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0x1E604002,   # fmov d2, d0
+        description="L: L4 fmov d2, d0 (copy v0[0]->v2[0] & zero v2[1], freeing slot)",
+    ),
+    PatchSite(
+        offset=0x12DB30,
+        original=0x6E080402,  # mov.d v2[0], v0[0]
+        patched=0x1E681004,   # fmov d4, #0.125
+        description="L: L4 fmov d4, #0.125 (v4=(0.125, 0.0) non-singular (a,b))",
+    ),
+    PatchSite(
+        offset=0x12DB38,
+        original=0x3D825A60,  # str q0, [x19, #0x960]
+        patched=0x3D825A64,   # str q4, [x19, #0x960]
+        description="L: L4 str q4, [x19, #0x960] (a=0.125, b=0; keep tx=ty=0)",
+    ),
+    # L5: CenterHUDPrimaryMinimalFromInertZoneModelComponent
+    PatchSite(
+        offset=0x13BC6C,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0x1E604002,   # fmov d2, d0
+        description="L: L5 fmov d2, d0 (copy v0[0]->v2[0] & zero v2[1], freeing slot)",
+    ),
+    PatchSite(
+        offset=0x13BC70,
+        original=0x6E080402,  # mov.d v2[0], v0[0]
+        patched=0x1E681004,   # fmov d4, #0.125
+        description="L: L5 fmov d4, #0.125 (v4=(0.125, 0.0) non-singular (a,b))",
+    ),
+    PatchSite(
+        offset=0x13BC7C,
+        original=0x3D829263,  # str q3, [x19, #0xa40]
+        patched=0x3D829264,   # str q4, [x19, #0xa40]
+        description="L: L5 str q4, [x19, #0xa40] (a=0.125, b=0; keep tx=ty=0)",
+    ),
+    # L6: CenterHUDPrimaryMinimalToInertZoneModelComponent
+    PatchSite(
+        offset=0x13E674,
+        original=0x6F00E402,  # movi.2d v2, #0
+        patched=0x1E604002,   # fmov d2, d0
+        description="L: L6 fmov d2, d0 (copy v0[0]->v2[0] & zero v2[1], freeing slot)",
+    ),
+    PatchSite(
+        offset=0x13E678,
+        original=0x6E080402,  # mov.d v2[0], v0[0]
+        patched=0x1E681004,   # fmov d4, #0.125
+        description="L: L6 fmov d4, #0.125 (v4=(0.125, 0.0) non-singular (a,b))",
+    ),
+    PatchSite(
+        offset=0x13E684,
+        original=0xAD148663,  # stp q3, q1, [x19, #0x290]
+        patched=0xAD148664,   # stp q4, q1, [x19, #0x290]
+        description="L: L6 stp q4, q1, [x19, #0x290] (a=0.125, b=0, c=0, d=1; tx=ty=0)",
     ),
     # Group E — Hide mitosisContainer when !isMitosisEnabled (CenterHUDMultiZoneMitosisBackgroundViewsComponent)
     PatchSite(
@@ -351,18 +477,42 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0xD503201F,   # nop
         description="C3: keep CenterHUDExclusionAreaDeterminationComponent.phase in .zones(1)",
     ),
-    # Group C2 — Skip formUnion(inertFrame) when primary active (CenterHUDExclusionAreaDeterminationComponent)
+    # Group C2 — Inert width <= 16.0 -> zero-width inertFrame; active > 16.0 -> primaryRect without formUnion
     PatchSite(
         offset=0x1DB8F8,
         original=0xAD790BA3,  # ldp q3, q2, [x29, #-0xe0]
-        patched=0xAD3807A0,   # stp q0, q1, [x29, #-0x100]
-        description="C2: store active primaryRect directly as currentFrame",
+        patched=0x1E661002,   # fmov d2, #16.0
+        description="C2: fmov d2, #16.0 (inert threshold: 8.0 <= 16.0 < active >= 34.0)",
     ),
     PatchSite(
         offset=0x1DB8FC,
         original=0xAD3A0FA2,  # stp q2, q3, [x29, #-0xc0]
-        patched=0x14000005,   # b 0x1001db910
-        description="C2: bypass formUnion(inertFrame) and jump to adjunct check",
+        patched=0x1E622020,   # fcmp d1, d2
+        description="C2: fcmp d1, d2 (compare primaryRect.size.width vs 16.0; NaN -> !gt)",
+    ),
+    PatchSite(
+        offset=0x1DB900,
+        original=0xD10303B4,  # sub x20, x29, #0xc0
+        patched=0x5400004C,   # b.gt 0x1001db908
+        description="C2: b.gt 0x1001db908 (active width > 16.0: keep primaryRect)",
+    ),
+    PatchSite(
+        offset=0x1DB904,
+        original=0x940F825B,  # bl 0x1005bc270 (formUnion)
+        patched=0xAD7903A1,   # ldp q1, q0, [x29, #-0xe0]
+        description="C2: ldp q1, q0, [x29, #-0xe0] (inert/NaN: load inert.size, inert.origin)",
+    ),
+    PatchSite(
+        offset=0x1DB908,
+        original=0xAD7A0BA0,  # ldp q0, q2, [x29, #-0xc0]
+        patched=0xAD3807A0,   # stp q0, q1, [x29, #-0x100]
+        description="C2: stp q0, q1, [x29, #-0x100] (store currentFrame=(origin,size))",
+    ),
+    PatchSite(
+        offset=0x1DB90C,
+        original=0xAD380BA0,  # stp q0, q2, [x29, #-0x100]
+        patched=0xD503201F,   # nop
+        description="C2: nop (fall through to adjunct check at 0x1001db910)",
     ),
     # Group B — Non-singular 8x8 R=4.0 inert capsule centered at (midX - 4.0, topY)
     PatchSite(
@@ -550,7 +700,7 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         patched=0x1E6E1000,   # fmov d0, #1.0
         description="G: clamp _kCAFilterInputMaxHeadroom from 1.12 to 1.0 to prevent EDR ramps",
     ),
-    # Group D — Emit .fixed(currentFrame) (tag=0) when active, Optional.none (0xff) when idle (MenuBarSteadyStateLayoutComponent)
+    # Group D — Emit .fixed(currentFrame) (tag=0) when active (> 16.0), Optional.none (0xff) when tag==0xfe or <= 16.0 or NaN
     PatchSite(
         offset=0x41FA4C,
         original=0xAD400400,  # ldp q0, q1, [x0]
@@ -561,37 +711,43 @@ PATCH_SITES: tuple[PatchSite, ...] = (
         offset=0x41FA50,
         original=0xAD108261,  # stp q1, q0, [x19, #0x210]
         patched=0x3941A008,   # ldrb w8, [x0, #0x68]
-        description="D: inline exclusion state tag load without clobbering q0/q1",
+        description="D: inline Optional<AnimatedCenterHUDExclusionArea> tag load",
     ),
     PatchSite(
         offset=0x41FA54,
         original=0xAD410400,  # ldp q0, q1, [x0, #0x20]
         patched=0x7103F91F,   # cmp w8, #0xfe
-        description="D: compare exclusion tag against 0xfe preserving notch fallback",
+        description="D: compare exclusion tag against 0xfe (.none)",
     ),
     PatchSite(
         offset=0x41FA58,
         original=0xAD0F8261,  # stp q1, q0, [x19, #0x1f0]
-        patched=0x54000080,   # b.eq 0x10041fa68
-        description="D: branch to physical-notch fallback when tag == 0xfe",
+        patched=0x540002E0,   # b.eq 0x10041fab4
+        description="D: branch to Optional.none (0xff) when tag == 0xfe (no physical notch)",
     ),
     PatchSite(
         offset=0x41FA5C,
         original=0x97FF788E,  # bl 0x1003fdc94
-        patched=0x1E602028,   # fcmp d1, #0.0
-        description="D: test currentFrame.size.width against 0.0",
+        patched=0x1E661002,   # fmov d2, #16.0
+        description="D: load defense-in-depth active width threshold 16.0 matching C2 & F",
     ),
     PatchSite(
         offset=0x41FA60,
         original=0x7100041F,  # cmp w0, #0x1
-        patched=0x540002AD,   # b.le 0x10041fab4
-        description="D: emit canonical Optional.none (0xff) when width <= 0.0 or NaN",
+        patched=0x1E622020,   # fcmp d1, d2
+        description="D: compare currentFrame.size.width against 16.0 (NaN -> le)",
     ),
     PatchSite(
         offset=0x41FA64,
         original=0x54000201,  # b.ne 0x10041faa4
-        patched=0x14000010,   # b 0x10041faa4
-        description="D: branch to .fixed(currentFrame) emission when active width > 0.0",
+        patched=0x5400028D,   # b.le 0x10041fab4
+        description="D: emit canonical Optional.none (0xff) when width <= 16.0 or NaN",
+    ),
+    PatchSite(
+        offset=0x41FA68,
+        original=0x910AC276,  # add x22, x19, #0x2b0
+        patched=0x1400000F,   # b 0x10041faa4
+        description="D: branch to .fixed(currentFrame) emission when active width > 16.0",
     ),
     PatchSite(
         offset=0x41FAA4,
@@ -681,7 +837,7 @@ def extract_arm64e_slice(data: bytes) -> tuple[bytes, str]:
 
 
 def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
-    """Validate all 74 original 26C62 instructions and return patched arm64e bytes."""
+    """Validate all 97 original 26C62 instructions and return patched arm64e bytes."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError(
@@ -711,7 +867,7 @@ def patch_arm64e_binary(arm64e_bytes: bytes) -> bytes:
 
 
 def verify_patched_instructions(arm64e_bytes: bytes) -> None:
-    """Confirm all 74 patched instructions are present at their exact offsets."""
+    """Confirm all 97 patched instructions are present at their exact offsets."""
     _validate_thin_arm64e_header(arm64e_bytes)
     if len(arm64e_bytes) < MIN_ARM64E_OFFSET:
         raise ValueError("patched arm64e slice truncated")
