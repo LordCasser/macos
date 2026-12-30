@@ -400,6 +400,7 @@ extern "C" int qcom_iris_session_open(Session *s) {
         inst.domain=H264_ENCODER;
         s->caps[QcomIrisCapProfileH264].value=4;
         s->caps[QcomIrisCapProfileHevc].value=0;
+        s->caps[QcomIrisCapMaxFrameQpHevc].value=0;
         s->caps[QcomIrisCapBitrate].value=4000000;
         s->caps[QcomIrisCapGopSize].value=30;
         s->caps[QcomIrisCapFrameRcEnable].value=1;

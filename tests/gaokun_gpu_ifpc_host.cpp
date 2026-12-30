@@ -2,7 +2,8 @@
 // Host ASan/UBSan + TSan test suite for A690 GMU IFPC (gpu/native/GaokunGpuIfpc.h):
 //   1. Exact A6xx cpu_gpu_lock header ABI (u16 list_length=180, u16 list_offset=104)
 //      and 90-pair (52 IFPC + 38 dynamic, RBBM_PERFCTR_CNTL last) packing & fault handling.
-//   2. TOCTOU-free Burst-Lease state machine (0 OOB in bursts, 200 ms quiet release,
+//   2. TOCTOU-free Burst-Lease state machine (0 OOB in bursts, 80 ms default quiet
+//      release, 40..100 ms runtime tuning, sleepCapMs() DCVS coordination,
 //      10 ms panel-off debounce, activeUsers/ringIdle exclusion, OOB_SET fail-closed,
 //      OOB_CLEAR fail-safe, latency/poll telemetry).
 //   3. Multi-threaded Burst-Lease stress (mutex-serialized acquire/releaseRef vs idle ticks).
@@ -123,41 +124,68 @@ void testBurstLeaseStateMachine() {
     assert(!lease.tryIdleRelease(t + 500000000ULL, true, true, [&]() { ++oobClearCalls; return true; }));
     assert(oobSetCalls == 0u && oobClearCalls == 0u);
 
-    // Arm at boot: starts with oobHeld=true from A690GmuPowerGx().
+    // Arm at boot: starts with oobHeld=true from A690GmuPowerGx() and 80 ms default holdoff.
+    assert(kDefaultIdleHoldoffMs == 80u && kIdleHoldoffNs == 80000000ULL);
+    assert(kMinIdleHoldoffMs == 40u && kMaxIdleHoldoffMs == 100u);
+    assert(lease.sleepCapMs(t, false) == 0u); // unarmed -> no DCVS sleep cap
     lease.arm(t);
     auto s = lease.snapshot();
-    assert(s.active == 1u && s.oobHeld == 1u && s.sets == 0u && s.clears == 0u && s.errs == 0u);
+    assert(s.active == 1u && s.oobHeld == 1u && s.idleHoldoffMs == 80u &&
+           s.sets == 0u && s.clears == 0u && s.errs == 0u);
+
+    // Runtime holdoff validation: strictly [40, 100] ms.
+    assert(!lease.setIdleHoldoffMs(0u));
+    assert(!lease.setIdleHoldoffMs(20u));
+    assert(!lease.setIdleHoldoffMs(39u));
+    assert(!lease.setIdleHoldoffMs(101u));
+    assert(!lease.setIdleHoldoffMs(200u));
+    assert(lease.idleHoldoffMs() == 80u);
+    assert(lease.setIdleHoldoffMs(40u) && lease.idleHoldoffMs() == 40u);
+    assert(lease.setIdleHoldoffMs(100u) && lease.idleHoldoffMs() == 100u);
+    assert(lease.setIdleHoldoffMs(80u) && lease.idleHoldoffMs() == 80u);
 
     // 1. 60 Hz / 120 Hz animation burst (60 frames at 16.6 ms cadence) -> ZERO OOB round-trips!
     for (unsigned frame = 0; frame < 60u; ++frame) {
         t += 16600000ULL;
         assert(lease.acquire(t, [&]() -> OobSetOutcome { ++oobSetCalls; return {true, true, 40, 4}; }));
-        // Mid-burst idle tick with activeUsers==1 MUST be skipped!
+        // Mid-burst idle tick with activeUsers==1 MUST be skipped, and sleepCapMs stays at 36 ms!
         assert(!lease.tryIdleRelease(t + 300000000ULL, true, true, [&]() { ++oobClearCalls; return true; }));
+        assert(lease.sleepCapMs(t + 300000000ULL, false) == 36u);
+        assert(lease.sleepCapMs(t + 300000000ULL, true) == kMinIdleSleepCapMs);
         lease.releaseRef(t + 200000ULL);
-        // Idle tick immediately after release (< 200 ms) MUST NOT clear!
+        // Idle tick before 80 ms holdoff (50 ms) MUST NOT clear!
         assert(!lease.tryIdleRelease(t + 50000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
+        // sleepCapMs bounds DCVS idle sleep to remaining holdoff + 2 ms (~32 ms).
+        const uint32_t cap = lease.sleepCapMs(t + 50000000ULL, false);
+        assert(cap >= 30u && cap <= 34u);
     }
     assert(oobSetCalls == 0u && oobClearCalls == 0u);
     s = lease.snapshot();
     assert(s.oobHeld == 1u && s.sets == 0u && s.clears == 0u && s.clearSkipsBusy == 60u);
 
-    // 2. Ring still busy even after >= 200 ms quiet -> MUST NOT clear!
-    assert(!lease.tryIdleRelease(t + 250000000ULL, false, false, [&]() { ++oobClearCalls; return true; }));
+    // 2. Ring still busy even after >= 80 ms quiet -> MUST NOT clear, and sleepCapMs stays 36 ms!
+    assert(!lease.tryIdleRelease(t + 90000000ULL, false, false, [&]() { ++oobClearCalls; return true; }));
     assert(oobClearCalls == 0u && lease.snapshot().oobHeld == 1u);
+    assert(lease.sleepCapMs(t + 90000000ULL, false) == 36u);
+
+    // 2b. Quiet at 79 ms (< 80 ms) with ringIdle=true MUST NOT clear; near-expiry sleepCapMs >= 14 ms.
+    assert(!lease.tryIdleRelease(t + 79000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
+    assert(lease.sleepCapMs(t + 79000000ULL, false) == kMinIdleSleepCapMs);
 
     // 3. OOB_GPU_CLEAR failure -> FAIL-SAFE: retain oobHeld == true, bump errs!
-    assert(!lease.tryIdleRelease(t + 250000000ULL, false, true, [&]() { ++oobClearCalls; return false; }));
+    assert(!lease.tryIdleRelease(t + 85000000ULL, false, true, [&]() { ++oobClearCalls; return false; }));
     assert(oobClearCalls == 1u);
     s = lease.snapshot();
     assert(s.oobHeld == 1u && s.clears == 0u && s.errs == 1u);
 
-    // 4. Successful idle release at >= 200 ms quiet with activeUsers==0 & ringIdle==true!
-    t += 250000000ULL;
+    // 4. Successful idle release at >= 80 ms quiet with activeUsers==0 & ringIdle==true!
+    t += 85000000ULL;
     assert(lease.tryIdleRelease(t, false, true, [&]() { ++oobClearCalls; return true; }));
     assert(oobClearCalls == 2u);
     s = lease.snapshot();
     assert(s.oobHeld == 0u && s.clears == 1u && s.errs == 1u);
+    // Once OOB is released, sleepCapMs MUST return 0 so DCVS sleeps full 200 ms!
+    assert(lease.sleepCapMs(t, false) == 0u && lease.sleepCapMs(t, true) == 0u);
     // Repeated idle tick when already released is a no-op.
     assert(!lease.tryIdleRelease(t + 50000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
     assert(oobClearCalls == 2u);
@@ -177,12 +205,25 @@ void testBurstLeaseStateMachine() {
     assert(s.oobHeld == 1u && s.sets == 1u && s.gxWasOff == 1u &&
            s.setWaitUsTotal == 85u && s.setWaitUsMax == 85u && s.setPollsMax == 17u);
 
-    // 7. Panel-off rapid release: blocked at 5 ms (< 10 ms debounce), succeeds at 15 ms!
+    // 6b. Runtime 40 ms A/B tuning: does not clear at 39 ms, clears cleanly at 41 ms!
+    assert(lease.setIdleHoldoffMs(40u));
+    assert(lease.snapshot().idleHoldoffMs == 40u);
+    assert(!lease.tryIdleRelease(t + 39000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
+    assert(lease.snapshot().oobHeld == 1u);
+    assert(lease.tryIdleRelease(t + 41000000ULL, false, true, [&]() { ++oobClearCalls; return true; }));
+    assert(lease.snapshot().oobHeld == 0u && lease.snapshot().clears == 2u);
+    assert(lease.sleepCapMs(t + 41000000ULL, false) == 0u);
+
+    // 7. Re-acquire + panel-off rapid release: blocked at 5 ms (< 10 ms debounce), succeeds at 15 ms!
+    t += 60000000ULL;
+    assert(lease.acquire(t, [&]() -> OobSetOutcome { ++oobSetCalls; return {true, true, 30, 6}; }));
+    lease.releaseRef(t + 100000ULL);
     assert(!lease.tryIdleRelease(t + 5000000ULL, true, true, [&]() { ++oobClearCalls; return true; }));
     assert(lease.snapshot().oobHeld == 1u);
+    assert(lease.sleepCapMs(t + 5000000ULL, true) == kMinIdleSleepCapMs);
     assert(lease.tryIdleRelease(t + 15000000ULL, true, true, [&]() { ++oobClearCalls; return true; }));
     s = lease.snapshot();
-    assert(s.oobHeld == 0u && s.clears == 2u);
+    assert(s.oobHeld == 0u && s.clears == 3u && lease.sleepCapMs(t + 15000000ULL, true) == 0u);
 }
 
 void testBurstLeaseConcurrentStress() {

@@ -24,6 +24,7 @@ def bindings(
     cover=None,
     gpu_client=None,
     hid_sensors=None,
+    slpi_als=None,
 ):
     nm = LLVM / "llvm-nm"
     if release_os.ACTIVE:
@@ -96,24 +97,35 @@ def bindings(
                 for x in read(nm, "-u", "-j", out / "GaokunCover.o").split()
                 if "15IOUSBHostDevice" in x
             )
-    if hid_sensors is not None:
-        verify_hid_event_service(
-            out / "GaokunHidSensors.o", prior, "__ZTV15GaokunHidSensor"
-        )
-        sensor_undef = set(read(nm, "-u", "-j", hid_sensors).split())
+    if hid_sensors is not None or slpi_als is not None:
+        hid_event_objs = []
+        if hid_sensors is not None:
+            verify_hid_event_service(
+                out / "GaokunHidSensors.o", prior, "__ZTV15GaokunHidSensor"
+            )
+            hid_event_objs.append(hid_sensors)
+        if slpi_als is not None:
+            verify_hid_event_service(
+                out / "GaokunSlpiAls.o", prior, "__ZTV16GaokunSlpiAlsHid"
+            )
+            hid_event_objs.append(slpi_als)
+        sensor_undef = set()
+        for hobj in hid_event_objs:
+            sensor_undef.update(read(nm, "-u", "-j", hobj).split())
         imports.update(x for x in sensor_undef if "17IOHIDEventService" in x)
         hid_event = {
             x
             for x in sensor_undef
             if "10IOHIDEvent" in x and "17IOHIDEventService" not in x
         }
+        allowed_hid_events = {
+            "__ZN10IOHIDEvent16temperatureEventEyij",
+            "__ZN10IOHIDEvent10powerEventEyxjjj",
+        }
+        if slpi_als is not None:
+            allowed_hid_events.add("__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj")
         require(
-            hid_event
-            <= {
-                "__ZN10IOHIDEvent16temperatureEventEyij",
-                "__ZN10IOHIDEvent10powerEventEyxjjj",
-            }
-            and bool(hid_event),
+            hid_event <= allowed_hid_events and bool(hid_event),
             "unexpected IOHIDEvent ABI",
         )
         imports.update(hid_event)
@@ -344,5 +356,11 @@ def verify_hid_event_service(obj, prior, vtable="__ZTV15GaokunHidSensor"):
                 sym in spec.get("bindings", {})
                 and rel_syms.get(sym) == int(spec["bindings"][sym], 16) + slide,
                 f"HID event binding {sym}",
+            )
+        if vtable == "__ZTV16GaokunSlpiAlsHid":
+            als_sym = "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj"
+            require(
+                rel_syms.get(als_sym) == 0xFFFFFE000AB6F638 + slide,
+                f"HID event binding {als_sym}",
             )
     print("Gaokun HID event service verified", len(entries), "slots")

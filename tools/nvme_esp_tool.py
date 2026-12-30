@@ -101,15 +101,21 @@ def _menu_paths(menu: bytes) -> list[str]:
         ids.add(name)
         if kernel == "Payloads/AdspTrial.efi" and entry.get("type") == "efi":
             tokens = args.split()
-            if "gk-spk=1" not in tokens or any(f.startswith(("gk-adsp-pre=", "gk-slpi-pre=")) for f in tokens):
+            if "gk-spk=1" not in tokens or any(f.startswith(("gk-adsp-pre=", "gk-slpi-pre=", "gk-nsp0-pre=")) for f in tokens):
                 raise ValueError("Invalid speaker firmware handoff")
             paths["efi/unixnu/payloads/adsptrial.efi"] = "EFI/UniXNU/" + kernel
             kernel = "Payloads/kernel-rw2.macho"
         elif kernel == "Payloads/SlpiTrial.efi" and entry.get("type") == "efi":
             tokens = args.split()
-            if any(f.startswith(("gk-slpi-pre=", "gk-adsp-pre=", "gk-spk=", "gk-mic=")) for f in tokens):
+            if any(f.startswith(("gk-slpi-pre=", "gk-adsp-pre=", "gk-nsp0-pre=", "gk-spk=", "gk-mic=")) for f in tokens):
                 raise ValueError("Invalid SLPI firmware handoff")
             paths["efi/unixnu/payloads/slpitrial.efi"] = "EFI/UniXNU/" + kernel
+            kernel = "Payloads/kernel-rw2.macho"
+        elif kernel == "Payloads/Nsp0Trial.efi" and entry.get("type") == "efi":
+            tokens = args.split()
+            if any(f.startswith(("gk-nsp0-pre=", "gk-slpi-pre=", "gk-adsp-pre=", "gk-spk=", "gk-mic=")) for f in tokens):
+                raise ValueError("Invalid NSP0 firmware handoff")
+            paths["efi/unixnu/payloads/nsp0trial.efi"] = "EFI/UniXNU/" + kernel
             kernel = "Payloads/kernel-rw2.macho"
         if not isinstance(kernel, str) or not re.fullmatch(r"Payloads/kernel-[A-Za-z0-9_-]+\.macho", kernel):
             raise ValueError(f"Unexpected kernel path in {name}")

@@ -25,10 +25,18 @@ def hosts(work):
     stubs.mkdir(exist_ok=True)
     for hdr in ("efi.h", "efilib.h", "UniXNULoader.h", "qebspil.h"):
         (stubs / hdr).write_text("/* host test mock provided by adsp_trial_host.c */\n")
-    for tag, ha, hs in (("adsp", 1, 0), ("slpi", 0, 1), ("both", 1, 1)):
+    for tag, ha, hs, hn in (
+        ("adsp", 1, 0, 0),
+        ("slpi", 0, 1, 0),
+        ("nsp0", 0, 0, 1),
+        ("adsp_slpi", 1, 1, 0),
+        ("adsp_nsp0", 1, 0, 1),
+        ("slpi_nsp0", 0, 1, 1),
+        ("all3", 1, 1, 1),
+    ):
         exe = work / f"trial_{tag}"
         sp.run(["xcrun", "clang", "-std=c11", "-fshort-wchar", *flags,
-                f"-DGK_HAS_ADSP={ha}", f"-DGK_HAS_SLPI={hs}",
+                f"-DGK_HAS_ADSP={ha}", f"-DGK_HAS_SLPI={hs}", f"-DGK_HAS_NSP0={hn}",
                 "-I", stubs, "-I", ROOT/"efi/adsp",
                 ROOT/"tests/adsp_trial_host.c", "-o", exe], check=True)
         sp.run([exe], check=True)

@@ -104,6 +104,7 @@ def firmware_client(avc=False):
     else CHECK(!publish());''')
     s = edit(s, "#include <atomic>", "#include <atomic>\n#include <thread>\n#include <chrono>")
     if avc:
+        s='#include "GaokunRtWire.h"\n'+s
         s=encoder_guest(s,kit("tests/vthost_host.cpp"))
     return edit(s, "    CHECK(vt_host_available());", "    testCloseAndCapabilities();\n    CHECK(vt_host_available());")
 
@@ -113,13 +114,75 @@ def encoder_guest(client, upstream):
     start=upstream.index("static void testVtEncode(")
     body=upstream[start:upstream.index("    /* Check firmware got aligned stride",start)]
     body=body.replace("gNextLargeEnc = false;","")
+    for codec in ("avc","hevc"):
+        old="com.unixnu.videoencoder.iris."+codec
+        new="com.apple.videotoolbox.videoencoder.ave."+codec
+        body=edit(body,f'"{old}"), {len(old)}',f'"{new}"), {len(new)}')
+    body=edit(body,'"HEVC_Main10_AutoLevel"','"HEVC_Main_AutoLevel"')
     body=body.replace("uint32_t finishFourcc)","uint32_t finishFourcc, bool full)")
     body+=upstream[upstream.index("    /* Create initial NV12 source surface",start):upstream.index("    /* Frame 1: IDR",start)].replace(
         'isHevc ? cc("420f")', 'full ? cc("420f")').replace('cc(",prp")','cc(",fpr")')
     body=edit(body,'prp.string("ForceKeyFrame")',
               'prp.string(full?"ForceKeyFrame":"EncoderForceKeyframe")')
+    # Request the actual reference-buffer protocol on half of the
+    # sessions. Plain sessions must not acquire any RT-only payloads.
+    body=edit(body,'auto sendEsetStr = [&](const char *k, const char *v) {',
+              'auto sendEsetStr = [&](const char *k, const char *v, int want=0) {')
+    offset=body.index('auto sendEsetStr')
+    end=body.index('auto sendEsetBool',offset)
+    body=body[:offset]+edit(body[offset:end],'err == 0);','err == want);')+body[end:]
+    body=edit(body,'    /* esta */',"""
+    if (isHevc) {
+        sendEsetStr("ProfileLevel","HEVC_Main444_AutoLevel",-12902);
+        sendEsetStr("ProfileLevel","HEVC_Main10_AutoLevel",-12902);
+    }
+    if (full) {
+        Plist pk,pv;
+        const int nk=pk.string("DPBRequirements");
+        const int key=pv.string("NumberOfFrames"),val=pv.integer(4);
+        int opts=pv.dict(&key,&val,1);
+        uint8_t text[512];
+        const auto req=g.nextReq++;
+        Writer wr(text,sizeof text);
+        wr.header(cc("eset"),FlagRequest,uuid,req);
+        wr.plist(cc(",key"),pk,nk);
+        wr.plist(cc(",val"),pv,opts);
+        CHECK(!vt_host_message(g.host,text,wr.size(),nullptr,0));
+        auto rep=g.waitReply(cc("eset"),req);
+        int32_t error=-1;
+        CHECK(paramS32(rep.raw.data(),uint32_t(rep.raw.size()),cc(",err"),error) && !error);
+    }
+    /* esta */""")
+    body=edit(body,'        if (forceKey) {',"""        if (full) {
+            Plist p;
+            const int fk[]={p.string("FrameNumber"),p.string("ReferenceType")};
+            const int fv[]={p.integer(fid-1),p.integer(1)};
+            const int entry=p.dict(fk,fv,2);
+            const int refs=p.array(&entry,1);
+            const int key=p.string("DPBReferenceFrames");
+            const int ks[]={p.string("AttachDPB"),p.string("UserFrameType"),p.string("SetDPB")};
+            const int vs[]={p.boolean(true),p.integer(forceKey?3:1),p.dict(&key,&refs,1)};
+            int dict=p.dict(ks,vs,fid==2?3:2);
+            uint8_t array[1024];
+            uint32_t length=p.write(dict,array,sizeof array);
+            CHECK(length);
+            appendRawPara(msg,cc(",fpr"),cc("=pls"),array,length);
+        } else if (forceKey) {""")
     body+="""
-    if (testFault==6) {
+    if (testFault==7) {
+        sendEfrm(1,500,true);
+        g.waitCondition([&]{return g.eemtCount>=1;});
+        sendEfrm(2,500,false);
+        // Neither Eemt is acknowledged. Keep the guest alive until the
+        // worker has released the media session. Close must not repeat END.
+        for (int j=0;j<500 && __atomic_load_n(&gk_avc_stats[GkAvcClosed],__ATOMIC_ACQUIRE)==0;++j)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(__atomic_load_n(&gk_avc_stats[GkAvcClosed],__ATOMIC_ACQUIRE)==1);
+        IOLockLock(&gDeviceLock);
+        CHECK(gFwSessions.empty() && gIovaMap.empty() && !gk_avc_stats[GkAvcSlots]);
+        IOLockUnlock(&gDeviceLock);
+        return;
+    } else if (testFault==6) {
         for (int fid=1;fid<=90;fid++) sendEfrm(fid,500,false);
         g.waitCondition([&]{return g.eemtCount>=90;});
         CHECK(!g.lastEemtErr && g.efdsCount==1 && g.eemtCount==90);
@@ -140,6 +203,10 @@ def encoder_guest(client, upstream):
         sendEfrm(fid,500,fid==3);
         g.waitCondition([&]{ return g.eemtCount >= (unsigned)fid; });
         CHECK(!g.lastEemtErr && g.efdsCount==1);
+        CHECK(containsBytes(g.lastEemtSbuf,reinterpret_cast<const uint8_t *>("DecodedPictureBuffer"),20)==full);
+        CHECK(containsBytes(g.lastEemtSbuf,reinterpret_cast<const uint8_t *>("SWRCMetaData"),12)==full);
+        const uint8_t pad[]={0,0,4,0,uint8_t(isHevc?0x4c:0x0c)};
+        CHECK(containsBytes(g.lastEemtSbuf,pad,sizeof pad)==full);
         CHECK(containsBytes(g.lastEemtSbuf,reinterpret_cast<const uint8_t *>("NotSync"),7)==(fid==2));
     }
     IOLockLock(&gDeviceLock);
@@ -153,11 +220,22 @@ def encoder_guest(client, upstream):
 """
     finish=upstream[upstream.index("    /* Drain with efin",start):upstream.index("int main(void)",start)]
     body+=finish.replace("&& err == 0);","&& err == (testFault==5 ? -12911 : 0));",1)
+    client=edit(client,'if (needReply) {','if (needReply && !(testFault==7 && h.type==cc("Eemt"))) {')
     client=client.replace("int main(int argc",body+"int main(int argc")
     client=client.replace("if (it->second.requirePort) return kIOReturnNotPermitted;",
                           "if (it->second.requirePort) return id==500 ? kIOReturnBadArgument : kIOReturnNotPermitted;")
     return edit(client,"    CHECK(g.host!=nullptr);","""
     CHECK(g.host!=nullptr);
+    if (argc>1 && !strcmp(argv[1],"no-reply")) {
+        testFault=7;
+        testVtEncode(g,cc("hvc1"),2560,400,cc("efin"),true);
+        vt_host_client_close(g.host);
+        CHECK(vt_host_error_stage==83 && vt_host_errors==1 && gk_avc_stats[GkAvcErrors]==1);
+        CHECK(gk_avc_stats[GkAvcClosed]==1 && gFwSessions.empty() && gIovaMap.empty());
+        CHECK(!gk_avc_stats[GkAvcSlots] && g.eemtCount==2);
+        puts("PASS lost Eemt reply releases encoder, DMA and ARP before guest close");
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"encode-pressure")) {
         testFault=6;
         testVtEncode(g,cc("hvc1"),512,256,cc("efin"),false);
@@ -180,12 +258,67 @@ def encoder_guest(client, upstream):
         testVtEncode(g,cc("avc1"),1280,720,cc("efin"),false);
         testVtEncode(g,cc("avc1"),512,256,cc("ecfr"),true);
         testVtEncode(g,cc("hvc1"),1920,1080,cc("efin"),false);
-        testVtEncode(g,cc("hvc1"),1280,720,cc("ecfr"),true);
+        testVtEncode(g,cc("hvc1"),2560,400,cc("ecfr"),true);
         CHECK(gk_avc_stats[GkEncH264]==6 && gk_avc_stats[GkEncHevc]==6);
         vt_host_client_close(g.host);
         CHECK(gk_avc_stats[GkAvcSubmitted]==12 && gk_avc_stats[GkAvcCoded]==12 && !gk_avc_stats[GkAvcSlots]);
-        CHECK(gk_avc_stats[GkAvcOptions]==4 && gk_avc_stats[GkAvcForced]==4 && gk_avc_stats[GkAvcSync]==4);
+        CHECK(gk_avc_stats[GkAvcOptions]==8 && gk_avc_stats[GkAvcForced]==4 && gk_avc_stats[GkAvcSync]==4);
         CHECK(!vt_host_errors && gFwSessions.empty() && gIovaMap.empty());
+        CHECK(gk_avc_stats[GkRtRequirements]==2 && gk_avc_stats[GkRtAttach]==6);
+        CHECK(gk_avc_stats[GkRtOutput]==6 && gk_avc_stats[GkRtSet]==2 && gk_avc_stats[GkRtProfileRefused]==4);
+        {
+            CHECK(gk_avc_stats[GkRtQuality]==1);
+            static_assert(gkrt::wideStrip(3840,544) && gkrt::wideStrip(2560,400));
+            static_assert(!gkrt::wideStrip(1920,1080) && !gkrt::wideStrip(3840,2160));
+            auto dpb=new gkrt::Timeline{};
+            gkrt::Frame f{};
+            f.mark=true;
+            dpb->completed(f,true,0,30);
+            f.clear();
+            dpb->completed(f,false,1,30);
+            dpb->completed(f,false,2,30);
+            auto &d=dpb->current;
+            CHECK(d.count==3 && d.entries[1].frameNumber==1 && d.entries[1].referenceType==2);
+            f.nRefs=1; f.ref[0]=1;
+            CHECK(dpb->refresh(f));
+            f.ref[0]=3;
+            CHECK(!dpb->refresh(f));
+            f.mark=true; f.replaces=1;
+            dpb->completed(f,false,3,30);
+            CHECK(d.count==3 && d.entries[1].frameNumber==3 && d.entries[2].frameNumber==2);
+            f.clear(); f.hasRefs=true;
+            f.refs.count=1; f.refs.entries[0].frameNumber=3;
+            dpb->completed(f,false,4,30);
+            CHECK(d.count==2 && d.entries[1].frameNumber==3);
+            f.clear(); f.nonRef=true;
+            dpb->completed(f,false,5,30);
+            f.nRefs=1; f.ref[0]=5;
+            CHECK(dpb->refresh(f));
+            dpb->completed(f,true,6,30);
+            CHECK(d.count==1 && d.frameNumberFromIdr==0);
+            // Six slots. At POC 6 VCP retains 0,2,3,4,5 and discards
+            // 1, so blind FIFO eviction would return the wrong history.
+            d.maxEntries=6;
+            for (int j=0;j<6;++j) {
+                f.clear(); f.ordered=true; f.order=uint32_t(j);
+                dpb->completed(f,!j,j,30);
+            }
+            gkrt::Plist p;
+            int steps[]={p.integer(0),p.integer(0),p.integer(0),p.integer(0),p.integer(1)};
+            int dk[]={p.string("NumNegativePics"),p.string("DeltaPOCS0Minus1")};
+            int dv[]={p.integer(5),p.array(steps,5)};
+            int rk=p.string("RPSData"),rv=p.dict(dk,dv,2);
+            int fk[]={p.string("POCLsb"),p.string("RPSInfo")};
+            int fv[]={p.integer(6),p.dict(&rk,&rv,1)};
+            uint8_t wire[1024];
+            auto len=p.write(p.dict(fk,fv,2),wire,sizeof wire);
+            f.clear();
+            CHECK(len && f.parse(wire,len) && f.count==5);
+            dpb->completed(f,false,6,30);
+            CHECK(d.count==6 && d.entries[5].order==0 && d.entries[4].order==2);
+            delete dpb;
+        }
+        puts("PASS RTVC reference metadata, ordinary sessions without padding, unsupported profiles rejected");
         puts("PASS end-to-end simulated VT AVC/HEVC, both ranges, force keyframe, opaque port and clean close");
         return 0;
     }""")
@@ -217,6 +350,9 @@ bool testVp9Description(const uint8_t *data,uint32_t bytes) {
         if avc and name=="IOKit/IOLib.h":
             stub+='\n#define kIOReturnNotReady ((IOReturn)0xe00002d8u)\n'
         if name == "IOKit/IOLocks.h":
+            if avc:
+                stub=edit(stub,'static inline void IOLockLock(',
+                          'static inline bool IOLockTryLock(IOLock *l) { vt_stub_lock_init(l); return pthread_mutex_trylock(&l->mu)==0; }\nstatic inline void IOLockLock(')
             stub = edit(stub, 'static inline int IOLockSleep(IOLock *l, void *, int) {',
                         'extern "C" void observeIrisSleep();\nstatic inline int IOLockSleep(IOLock *l, void *, int) {\n    observeIrisSleep();')
         if name == "IOKit/IOMemoryDescriptor.h":
@@ -309,7 +445,7 @@ struct PinnedDma {
             sp.run([vt/name,"pll-lock"],check=True,timeout=45)
         if name=="host":
             if avc:
-                for case in ("encode","encode-sync-fail","encode-pressure"):
+                for case in ("encode","encode-sync-fail","encode-pressure","no-reply"):
                     sp.run([vt/name,case],check=True,timeout=45)
             for mode in ("avc-only","default","1","2","3","4"):
                 sp.run([vt/name,mode],check=True,timeout=45)

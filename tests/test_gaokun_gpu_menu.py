@@ -55,6 +55,16 @@ class TestGpuMenu(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.options(bad)
 
+    def test_touch_12m_rollback_switch(self):
+        self.assertNotIn("gk-touch-12m", self.arguments(UBWC))
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-touch-12m", daily)
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-touch-12m={value}")["gk-touch-12m"], value)
+        for bad in ("gk-touch-12m=2", "gk-touch-12m=12", "gk-touch-12m=0 gk-touch-12m=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_iris_firmware_requires_explicit_flag_and_capable_kernel(self):
         key = package.VIDEO_FW
         for flags in ("", UBWC + " gk-dpu-rot=1"):
@@ -276,6 +286,17 @@ class TestGpuMenu(unittest.TestCase):
         )
         package.validate_dynamic_island_options(package.effective(UBWC + " gk-di=1"), kernel)
 
+    def test_touch_irq_rollback_switch(self):
+        self.assertEqual(package.TOUCH_IRQ, "gk-touch-irq")
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-touch-irq", daily)
+        self.assertNotIn("gk-touch-irq", self.arguments(daily))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-touch-irq={value}")["gk-touch-irq"], value)
+        for bad in ("gk-touch-irq=2", "gk-touch-irq=yes", "gk-touch-irq=0 gk-touch-irq=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
     def test_selected_kernel_must_support_both_options(self):
         kernel = mock.Mock()
         package.validate_gpu_options(package.effective(M9), kernel)
@@ -292,6 +313,44 @@ class TestGpuMenu(unittest.TestCase):
         package.validate_gpu_options(selected, kernel)
         kernel.read_bytes.return_value = scan + cpu
         package.validate_gpu_options(package.effective(M9 + " gpu-ttbr=1"), kernel)
+
+    def test_par_perproc_rollback_switch(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        self.assertNotIn("gk-par-perproc", self.arguments(daily))
+        self.assertNotIn("gk-par-perproc", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{daily} gk-par-perproc={value}")["gk-par-perproc"], value)
+            self.assertEqual(self.arguments(f"{UBWC} gk-par-perproc={value}")["gk-par-perproc"], value)
+        for bad in ("gk-par-perproc=2", "gk-par-perproc=yes", "gk-par-perproc=0 gk-par-perproc=1"):
+            with self.assertRaises(ValueError):
+                package.options(bad)
+
+    def test_display_report_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertNotIn("gk-disp-rep", self.arguments(daily))
+        self.assertNotIn("gk-disp-rep", profile)
+        self.assertNotIn("gk-disp-rep", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-disp-rep={value}")["gk-disp-rep"], value)
+            self.assertEqual(package.options(f"gk-disp-rep={value}")["gk-disp-rep"], value)
+        for bad in ("gk-disp-rep=2", "gk-disp-rep=yes", "gk-disp-rep=", "gk-disp-rep=0 gk-disp-rep=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-disp-rep keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # Both gk-disp-rep=0 and gk-disp-rep=1 require a capable kernel carrying both markers.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-disp-rep\0", b"GaokunDisplayReport\0"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-disp-rep\0GaokunDisplayReport\0"
+            package.validate_gpu_options(package.effective(f"gk-disp-rep={value}"), kernel)
 
 
 if __name__ == "__main__":

@@ -262,6 +262,17 @@ void testGaokunIrqPollFence() {
         assert(ev.fencePolls == 12u && ev.fenceTimeouts == 0u);
         assert(hw.delays == 12u && hw.gpuStatusReads == 1u);
         assert(hw.keepaliveVal == 0u && hw.keepaliveWrites == 2u);
+        hw.gpuStatus=0;
+        hw.cleared=0;
+        hw.gpuHandler(hw.gpuCtx);
+        assert(!gaokun::faulted(ev) && ev.completed==1 && ev.emptyIrqs==1 && hw.gpuStatusReads==3);
+        assert(!hw.cleared && !hw.keepaliveVal);
+        hw.gpuStatus=1u<<20;
+        hw.gpuHandler(hw.gpuCtx);
+        assert(!ev.emptyStreak && ev.completed==2 && !gaokun::faulted(ev));
+        hw.gpuStatus=0;
+        for (int j=0;j<3;j++) hw.gpuHandler(hw.gpuCtx);
+        assert(gaokun::faulted(ev) && ev.completed==2 && !hw.keepaliveVal);
     }
 
     // 2. pollFence == true: permanently stuck fence times out at 100 polls, NEVER touches GPU 0x201,

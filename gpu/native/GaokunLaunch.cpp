@@ -8,6 +8,12 @@
 #if GK3_DEVICE
 #include <IOKit/IOLocks.h>
 #include <mach/mach_time.h>
+#if GK3_MAIN
+#include <IOKit/IOLib.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+extern "C" void gaokun_dcvs_notify_policy(void);
+#endif
 extern "C" void gaokun_gpu_log(const char *,...) __attribute__((format(printf,1,2)));
 #endif
 namespace gaokun {
@@ -204,11 +210,12 @@ void armIfpc(Platform &p, NativeAdrenoRing &ring) {
         ring.enableIfpc(shadowOk);
         IOLockLock(lock);
         gIfpcLease.arm(ifpcNowNs());
+        const uint32_t holdMs = gIfpcLease.idleHoldoffMs();
         IOLockUnlock(lock);
         __atomic_store_n(&gIfpcLock, lock, __ATOMIC_RELEASE);
         __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
-        gaokun_gpu_log("GMU IFPC active (hyst=0x%x pwrup=%u shadowRptr=%u)",
-                       ifpc::kGmuInterFrameHyst, ifpc::kPwrupTotalCount, unsigned(shadowOk));
+        gaokun_gpu_log("GMU IFPC active (hyst=0x%x pwrup=%u shadowRptr=%u holdMs=%u)",
+                       ifpc::kGmuInterFrameHyst, ifpc::kPwrupTotalCount, unsigned(shadowOk), holdMs);
     } else {
         if (lock) IOLockFree(lock);
         __atomic_fetch_add(&gIfpcArmErrs, 1u, __ATOMIC_RELAXED);
@@ -301,4 +308,80 @@ extern "C" void gaokun_ifpc_idle_tick(bool panelOff) {
         [&]() { return A690GmuOobGpuClear(&p.device->gmu) == A690GmuSuccess; });
     IOLockUnlock(lock);
 }
+
+extern "C" uint32_t gaokun_ifpc_sleep_cap_ms(bool panelOff) {
+    if (!__atomic_load_n(&gaokun::gIfpcActive, __ATOMIC_ACQUIRE))
+        return 0u;
+    IOLock *lock = __atomic_load_n(&gaokun::gIfpcLock, __ATOMIC_ACQUIRE);
+    if (!lock) return 0u;
+    IOLockLock(lock);
+    const uint32_t cap = gaokun::gIfpcLease.sleepCapMs(gaokun::ifpcNowNs(), panelOff);
+    IOLockUnlock(lock);
+    return cap;
+}
+
+#if GK3_MAIN
+extern "C" uint32_t gaokun_ifpc_get_hold_ms(void) {
+    if (!__atomic_load_n(&gaokun::gIfpcActive, __ATOMIC_ACQUIRE))
+        return 0u;
+    IOLock *lock = __atomic_load_n(&gaokun::gIfpcLock, __ATOMIC_ACQUIRE);
+    if (!lock) return 0u;
+    IOLockLock(lock);
+    const uint32_t ms = gaokun::gIfpcLease.idleHoldoffMs();
+    IOLockUnlock(lock);
+    return ms;
+}
+
+extern "C" int gaokun_ifpc_set_hold_ms(uint32_t ms) {
+    if (ms < gaokun::ifpc::kMinIdleHoldoffMs || ms > gaokun::ifpc::kMaxIdleHoldoffMs)
+        return EINVAL;
+    if (!__atomic_load_n(&gaokun::gIfpcActive, __ATOMIC_ACQUIRE))
+        return ENODEV;
+    IOLock *lock = __atomic_load_n(&gaokun::gIfpcLock, __ATOMIC_ACQUIRE);
+    if (!lock) return ENODEV;
+    IOLockLock(lock);
+    const bool ok = gaokun::gIfpcLease.setIdleHoldoffMs(ms);
+    IOLockUnlock(lock);
+    if (!ok) return EINVAL;
+    gaokun_dcvs_notify_policy();
+    return 0;
+}
+
+namespace {
+int gaokun_ifpc_hold_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = int(gaokun_ifpc_get_hold_ms()), changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (value < int(gaokun::ifpc::kMinIdleHoldoffMs) ||
+        value > int(gaokun::ifpc::kMaxIdleHoldoffMs))
+        return EINVAL;
+    return gaokun_ifpc_set_hold_ms(uint32_t(value));
+}
+
+int gaokun_ifpc_info_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    gaokun::ifpc::BurstLeaseStats st{};
+    gaokun_ifpc_stats(&st);
+    char text[224];
+    const int n = snprintf(
+        text, sizeof(text),
+        "active=%u oob=%u holdMs=%u sets=%u clears=%u gxOff=%u errs=%u "
+        "waitMaxUs=%u waitTotUs=%u pollsMax=%u skipBusy=%u",
+        st.active, st.oobHeld, st.idleHoldoffMs, st.sets, st.clears, st.gxWasOff,
+        st.errs, st.setWaitUsMax, st.setWaitUsTotal, st.setPollsMax, st.clearSkipsBusy);
+    if (n <= 0) return EBUSY;
+    if (size_t(n) >= sizeof(text)) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, size_t(n) + 1u);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_ifpc_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, gaokun_ifpc_hold_sysctl, "I",
+            "A690 GMU IFPC BurstLease idle holdoff in ms (40..100, default 80; 0 if inactive)");
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_ifpc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, gaokun_ifpc_info_sysctl, "A",
+            "A690 GMU IFPC BurstLease state, holdoff, OOB transitions and wait telemetry");
+} // namespace
+#endif // GK3_MAIN
 #endif

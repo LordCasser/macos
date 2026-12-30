@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// sc8280xp.dtsi pil_adsp_mem & pil_slpi_mem. No guesses about unnamed holes or RAM.
+// sc8280xp.dtsi pil_adsp_mem, pil_slpi_mem & pil_nsp0_mem. No guesses about unnamed holes or RAM.
 #pragma once
-#define GK_ADSP_BASE 0x86c00000u
-#define GK_ADSP_SIZE 0x02000000u
-#define GK_SLPI_BASE 0x88c00000u
-#define GK_SLPI_SIZE 0x01500000u
+#define GK_ADSP_BASE    0x86c00000u
+#define GK_ADSP_SIZE    0x02000000u
+#define GK_SLPI_BASE    0x88c00000u
+#define GK_SLPI_SIZE    0x01500000u
+#define GK_NSP0_BASE    0x8a100000u
+#define GK_NSP0_SIZE    0x01e00000u
+#define GK_GPU_ZAP_BASE 0x8bf00000u
 
-_Static_assert((UINT64)GK_ADSP_BASE + (UINT64)GK_ADSP_SIZE <= (UINT64)GK_SLPI_BASE,
-               "ADSP and SLPI carveouts must be disjoint");
+_Static_assert((UINT64)GK_ADSP_BASE + (UINT64)GK_ADSP_SIZE == (UINT64)GK_SLPI_BASE,
+               "ADSP and SLPI carveouts must be contiguous and disjoint");
+_Static_assert((UINT64)GK_SLPI_BASE + (UINT64)GK_SLPI_SIZE == (UINT64)GK_NSP0_BASE,
+               "SLPI and NSP0 carveouts must be contiguous and disjoint");
+_Static_assert((UINT64)GK_NSP0_BASE + (UINT64)GK_NSP0_SIZE == (UINT64)GK_GPU_ZAP_BASE,
+               "NSP0 carveout must abut pil_gpu_mem without overlap");
 
 static inline int gk_region_reserved(const void *map, UINTN bytes, UINTN stride,
                                      UINT64 base, UINT64 size)
@@ -45,4 +52,9 @@ static inline int gk_adsp_reserved(const void *map, UINTN bytes, UINTN stride)
 static inline int gk_slpi_reserved(const void *map, UINTN bytes, UINTN stride)
 {
     return gk_region_reserved(map, bytes, stride, GK_SLPI_BASE, GK_SLPI_SIZE);
+}
+
+static inline int gk_nsp0_reserved(const void *map, UINTN bytes, UINTN stride)
+{
+    return gk_region_reserved(map, bytes, stride, GK_NSP0_BASE, GK_NSP0_SIZE);
 }

@@ -1085,7 +1085,19 @@ void testSnapshotFormatter() {
            strstr(buf, "frpc=5/0/rel1/-5/rev999") &&
            strstr(buf, "sv=7/1/0/0/20000/0/80000521/20000") &&
            strstr(buf, "name=[tcs3701_ambient_light_012345678]") &&
-           strstr(buf, "suid=1122334455667788:99aabbccddeeff00"));
+           strstr(buf, "suid=1122334455667788:99aabbccddeeff00") &&
+           strstr(buf, " hid=") == nullptr);
+
+    // Step 4 HID ALS diagnostic suffix fits comfortably inside 768 B buffer.
+    s.hidState = 1U;
+    s.hidTx = 42U;
+    s.hidCopy = 3U;
+    s.hidSetProps = 2U;
+    s.hidReportIntervalUs = 250000U;
+    s.hidLastLux = 69;
+    n = formatSlpiInfo(s, buf, sizeof(buf));
+    assert(n > 0 && n < 700);
+    assert(strstr(buf, " hid=1/tx42/cp3/sp2/ri250000/l69") != nullptr);
 }
 
 } // namespace

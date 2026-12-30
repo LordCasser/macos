@@ -133,8 +133,16 @@ static uint64_t gLastProximityTime = 0;
 static uint64_t gLastHintTime = 0;
 static uint64_t gPalmWindowTicks = 0;
 static uint64_t gIdleHoldTicks = 0;
+static uint64_t gStylusNoiseHoldTicks = 0;
+static uint64_t gStylusNoiseUntil = 0;
+static uint32_t gStylusNoiseDrops = 0;
 static uint32_t gCascadeIdle = 0;
 static uint32_t gMasterResetSeq = 0;
+
+static inline bool isStylusNoiseGated(uint64_t now) {
+    const uint64_t until = __atomic_load_n(&gStylusNoiseUntil, __ATOMIC_ACQUIRE);
+    return until != 0ULL && now < until;
+}
 
 // Lock-free atomic pressure mailbox updated from USB IF0 IRQ callback.
 static uint64_t gMcuPacked = 0; // (stamp>>8)<<16 | slots[3]
@@ -219,13 +227,14 @@ public:
         return handleReport(reportBuf, kIOHIDReportTypeInput, 0) == kIOReturnSuccess;
     }
     void reportIrqStats(bool latch, uint32_t hits, uint32_t guards,
-                        uint32_t csumBad, uint32_t busFiller) {
+                        uint32_t csumBad, uint32_t busFiller, uint32_t noiseDrops) {
         if (isInactive()) return;
         setProperty("GaokunPenIrqLatch", unsigned(latch), 32);
         setProperty("GaokunPenIrqHits", hits, 32);
         setProperty("GaokunPenGuardReads", guards, 32);
         setProperty("GaokunPenCsumBad", csumBad, 32);
         setProperty("GaokunPenBusFiller", busFiller, 32);
+        setProperty("GaokunPenNoiseDrops", noiseDrops, 32);
     }
 };
 OSDefineMetaClassAndStructors(GaokunPen, IOHIDDevice)
@@ -562,7 +571,8 @@ void worker(void *, wait_result_t) {
         irqHits = 0;
         guardReads = 0;
         reportTicks = 0;
-        if (penHid) penHid->reportIrqStats(slave.irqLatched(), 0, 0, 0, 0);
+        if (penHid) penHid->reportIrqStats(slave.irqLatched(), 0, 0, 0, 0,
+            __atomic_load_n(&gStylusNoiseDrops, __ATOMIC_RELAXED));
 
         if (opened != ready) {
             // Retry every 2 s in case master FW was still loading at boot.
@@ -647,7 +657,8 @@ void worker(void *, wait_result_t) {
                     else if (res == kWaitGuard) ++guardReads;
                     if (!fast && penHid && (reportTicks < 4U || (reportTicks & 15U) == 0U)) {
                         penHid->reportIrqStats(slave.irqLatched(), irqHits, guardReads,
-                                               slave.csumBadCount(), slave.busFillerCount());
+                                               slave.csumBadCount(), slave.busFillerCount(),
+                                               __atomic_load_n(&gStylusNoiseDrops, __ATOMIC_RELAXED));
                     }
                     if (!fast) ++reportTicks;
                     return;
@@ -665,7 +676,8 @@ void worker(void *, wait_result_t) {
                 IOSleep(ms);
                 if (!fast && penHid && (reportTicks < 4U || (reportTicks & 15U) == 0U)) {
                     penHid->reportIrqStats(slave.irqLatched(), irqHits, guardReads,
-                                           slave.csumBadCount(), slave.busFillerCount());
+                                           slave.csumBadCount(), slave.busFillerCount(),
+                                           __atomic_load_n(&gStylusNoiseDrops, __ATOMIC_RELAXED));
                 }
                 if (!fast) ++reportTicks;
             };
@@ -738,7 +750,12 @@ void worker(void *, wait_result_t) {
             }
 
             unsigned ar = 0, ac = 0;
-            const bool hasPen = anchor(frame, ar, ac);
+            const bool rawPen = anchor(frame, ar, ac);
+            // Master suffix[24] >= 3000 (stock HimaxAfeAdapter::BuildStylus): suppress
+            // spurious slave stylus frames under strong RF/charger interference.
+            const bool noiseGated = rawPen && isStylusNoiseGated(now);
+            if (noiseGated) __atomic_fetch_add(&gStylusNoiseDrops, 1U, __ATOMIC_RELAXED);
+            const bool hasPen = rawPen && !noiseGated;
             if (hasPen) {
                 lastActiveTime = now;
 
@@ -1033,11 +1050,29 @@ inline void forgetSlaveFrames() {
     __atomic_add_fetch(&gMasterResetSeq, 1U, __ATOMIC_RELEASE);
 }
 
+// Fail-open 200 ms lease updated by master GaokunTouch when suffix[24] >= 3000.
+// Automatically expires if master enters IDLE, stalls, or closes SPI.
+#define EGO_PEN_HAS_STYLUS_NOISE_GATE 1
+inline void setStylusNoiseHigh(bool high) {
+    if (!high) {
+        __atomic_store_n(&gStylusNoiseUntil, 0ULL, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t hold = __atomic_load_n(&gStylusNoiseHoldTicks, __ATOMIC_ACQUIRE);
+    if (!hold) return;
+    const uint64_t now = mach_absolute_time();
+    const uint64_t until = (now <= UINT64_MAX - hold) ? (now + hold) : UINT64_MAX;
+    __atomic_store_n(&gStylusNoiseUntil, until, __ATOMIC_RELEASE);
+}
+
 void start() {
     unsigned enable = 0;
     if (!PE_parse_boot_argn("gk-pen", &enable, sizeof(enable)) || enable != 1) return;
     nanoseconds_to_absolutetime(160000000ULL, &gPalmWindowTicks);
     nanoseconds_to_absolutetime(3000000000ULL, &gIdleHoldTicks);
+    uint64_t noiseHoldTicks = 0;
+    nanoseconds_to_absolutetime(200000000ULL, &noiseHoldTicks);
+    __atomic_store_n(&gStylusNoiseHoldTicks, noiseHoldTicks, __ATOMIC_RELEASE);
     auto *created = IOLockAlloc();
     if (!created) return;
     __atomic_store_n(&gLock, created, __ATOMIC_RELEASE);

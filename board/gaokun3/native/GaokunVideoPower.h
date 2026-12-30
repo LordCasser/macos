@@ -11,6 +11,8 @@ namespace gaokun::video {
 static_assert(SM8550_GCC_BASE == kGccVideoPagePa && SM8550_GCC_SIZE == kGccVideoPageSize);
 static_assert(SM8550_VIDEO_CC_BASE == kVideoccBasePa && SM8550_VIDEO_CC_SIZE == kVideoccSize);
 
+// gaokun_video_supply refuses the shared GPU budget before voting any rail.
+inline constexpr int kVideoBudgetHold = -90;
 inline constexpr int kVideoThermalHold = -102;
 
 // For VT, stop at the first board SoC escalation on either local sensor.

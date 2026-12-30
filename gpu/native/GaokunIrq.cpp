@@ -63,12 +63,25 @@ void primary(void *ctx) {
         fenceOk = read(e.gmu, 0x9310, fence) && !fence;
     }
     bool ok = fenceOk && !faulted(e) && read(e.gpu, 0x201, status);
-    if (ok) {
+    // A level interrupt can still be pending at the GIC after the
+    // preceding clear. Confirm an empty status under the same keepalive.
+    // A stale delivery is not a flush. Bound consecutive empty IRQs so
+    // a stuck line still trips the existing fault path.
+    if (ok && !status) ok = read(e.gpu, 0x201, status);
+    if (ok && !status) {
+        __atomic_fetch_add(&e.emptyIrqs,1u,__ATOMIC_RELAXED);
+        ok = __atomic_add_fetch(&e.emptyStreak,1u,__ATOMIC_RELAXED) <= 2u;
+    } else if (ok) {
+        __atomic_store_n(&e.emptyStreak,0u,__ATOMIC_RELAXED);
         mark(e.seen, status);
         const uint32_t asserted = status & enabled;
         ok = asserted && write(e.gpu, 0x37, asserted) && !(asserted & ~normal);
     }
-    if (!write(e.gmu, 0x50c3, 0) || !ok) { fail(route); return; }
+    if (!write(e.gmu, 0x50c3, 0) || !ok) {
+        __atomic_store_n(&e.fatalStatus,status,__ATOMIC_RELEASE);
+        fail(route);
+        return;
+    }
     if ((status & flush) && !faulted(e)) {
         __atomic_fetch_add(&e.completed, 1u, __ATOMIC_RELEASE);
 #if GK3_DEVICE

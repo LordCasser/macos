@@ -92,9 +92,72 @@ static void test_slpi_and_coexistence(void) {
     assert(gk_slpi_reserved(map,sizeof(map),stride));
 }
 
+static void test_nsp0_and_triple_coexistence(void) {
+    // Exact contiguity & disjointness across ADSP + SLPI + NSP0 + GPU ZAP:
+    //   ADSP [0x86c00000..0x88c00000) 32 MiB
+    //   SLPI [0x88c00000..0x8a100000) 21 MiB
+    //   NSP0 [0x8a100000..0x8bf00000) 30 MiB
+    //   GPU  [0x8bf00000..0x8bf02000)  8 KiB
+    assert(GK_NSP0_BASE == 0x8a100000u && GK_NSP0_SIZE == 0x01e00000u);
+    assert(GK_GPU_ZAP_BASE == 0x8bf00000u);
+    assert((UINT64)GK_ADSP_BASE + (UINT64)GK_ADSP_SIZE == (UINT64)GK_SLPI_BASE);
+    assert((UINT64)GK_SLPI_BASE + (UINT64)GK_SLPI_SIZE == (UINT64)GK_NSP0_BASE);
+    assert((UINT64)GK_NSP0_BASE + (UINT64)GK_NSP0_SIZE == (UINT64)GK_GPU_ZAP_BASE);
+
+    struct {EFI_MEMORY_DESCRIPTOR d; UINT64 tail;} map[5]={
+        {{.PhysicalStart=GK_ADSP_BASE, .NumberOfPages=GK_ADSP_SIZE>>12, .Type=EfiReservedMemoryType}, 0},
+        {{.PhysicalStart=GK_SLPI_BASE, .NumberOfPages=GK_SLPI_SIZE>>12, .Type=EfiReservedMemoryType}, 0},
+        {{.PhysicalStart=GK_NSP0_BASE, .NumberOfPages=(GK_NSP0_SIZE>>12)-4, .Type=EfiReservedMemoryType}, 0},
+        {{.PhysicalStart=GK_NSP0_BASE+GK_NSP0_SIZE-0x4000, .NumberOfPages=4, .Type=EfiReservedMemoryType}, 0},
+        {{.PhysicalStart=GK_GPU_ZAP_BASE, .NumberOfPages=2, .Type=EfiReservedMemoryType}, 0},
+    };
+    const UINTN stride=sizeof(map[0]);
+    assert(gk_adsp_reserved(map,sizeof(map),stride));
+    assert(gk_slpi_reserved(map,sizeof(map),stride));
+    assert(gk_nsp0_reserved(map,sizeof(map),stride));
+
+    // Corrupting NSP0 type must fail ONLY NSP0 (ADSP & SLPI stay valid).
+    map[3].d.Type=EfiConventionalMemory;
+    assert(gk_adsp_reserved(map,sizeof(map),stride));
+    assert(gk_slpi_reserved(map,sizeof(map),stride));
+    assert(!gk_nsp0_reserved(map,sizeof(map),stride));
+    map[3].d.Type=EfiReservedMemoryType;
+
+    // Runtime attribute on NSP0 fails ONLY NSP0.
+    map[2].d.Attribute=EFI_MEMORY_RUNTIME;
+    assert(gk_adsp_reserved(map,sizeof(map),stride));
+    assert(gk_slpi_reserved(map,sizeof(map),stride));
+    assert(!gk_nsp0_reserved(map,sizeof(map),stride));
+    map[2].d.Attribute=0;
+
+    // 1-page gap inside NSP0 fails ONLY NSP0.
+    --map[2].d.NumberOfPages;
+    assert(gk_adsp_reserved(map,sizeof(map),stride));
+    assert(gk_slpi_reserved(map,sizeof(map),stride));
+    assert(!gk_nsp0_reserved(map,sizeof(map),stride));
+    ++map[2].d.NumberOfPages;
+
+    // Overlapping NSP0 descriptors fail ONLY NSP0.
+    ++map[2].d.NumberOfPages;
+    assert(gk_adsp_reserved(map,sizeof(map),stride));
+    assert(gk_slpi_reserved(map,sizeof(map),stride));
+    assert(!gk_nsp0_reserved(map,sizeof(map),stride));
+    --map[2].d.NumberOfPages;
+
+    // GPU ZAP descriptor encroaching 1 page below 0x8bf00000 fails ONLY NSP0.
+    map[4].d.PhysicalStart=GK_GPU_ZAP_BASE-0x1000;
+    assert(gk_adsp_reserved(map,sizeof(map),stride));
+    assert(gk_slpi_reserved(map,sizeof(map),stride));
+    assert(!gk_nsp0_reserved(map,sizeof(map),stride));
+    map[4].d.PhysicalStart=GK_GPU_ZAP_BASE;
+
+    assert(gk_nsp0_reserved(map,sizeof(map),stride));
+}
+
 int main(void) {
     test_adsp();
     test_slpi_and_coexistence();
-    puts("PASS ADSP+SLPI reserved memory, disjointness, gaps, aliases and malformed descriptors");
+    test_nsp0_and_triple_coexistence();
+    puts("PASS ADSP+SLPI+NSP0 reserved memory, disjointness, gaps, aliases and malformed descriptors");
     return 0;
 }

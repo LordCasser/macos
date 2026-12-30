@@ -270,9 +270,9 @@ Failure prepare(Device &d, const Inputs &in) {
         return d.error = Failure::Board;
 #if GK3_DEVICE && GK3_MAIN
     {
-        unsigned ifpcArg = 0;
-        if (PE_parse_boot_argn("gk-ifpc", &ifpcArg, sizeof(ifpcArg)) && ifpcArg == 1u)
-            A690GmuEnableIfpc = 1u;
+        unsigned ifpcArg = 1u;
+        PE_parse_boot_argn("gk-ifpc", &ifpcArg, sizeof(ifpcArg));
+        A690GmuEnableIfpc = (ifpcArg != 0u) ? 1u : 0u;
     }
 #endif
     if (!planTables(d) || auditTables(d, false))

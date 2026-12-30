@@ -124,6 +124,7 @@ TOUCH_GENI = "gaokun-touch-geni"
 TOUCH_SYNC = "gaokun-touch-sync"
 EC_INFO = "gaokun-ec-info"
 TOUCH_FILTER = "gaokun-touch-filter"
+TOUCH_12M = "gk-touch-12m"
 PEN = "gk-pen"
 SE6_PROBE = "gaokun-se6-probe"
 DPU_PROBE = "gaokun-dpu-probe"
@@ -176,7 +177,11 @@ HID_SENSORS = "gaokun-hid-sensors"
 TOUCH_IDLE = "gk-touch-idle"
 SLPI_OPT = "gk-slpi"
 DYNAMIC_ISLAND = "gk-di"
-EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, DYNAMIC_ISLAND, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE)
+TOUCH_FHOP = "gk-touch-fhop"
+TOUCH_IRQ = "gk-touch-irq"
+PAR_PERPROC = "gk-par-perproc"
+DISP_REP = "gk-disp-rep"
+EXPERIMENTS = (VIDEO_VP9, VIDEO_VT, VIDEO_FW, USB_STORE, NVME_SMART, USB_SS_MASK, LIVE_COVER, SMART_CHG, HID_SENSORS, TOUCH_IDLE, SLPI_OPT, DYNAMIC_ISLAND, UBWC_SCAN, DPU_ROTATE, DPU_PCC, GPU_TTBR, GPU_IFPC, GK_PT, APP_METAL, PRESENT_KEEP, CPU8, WIFI_EARLY, SWAP_DISPATCH, DISPLAY_IRQ, ESP_RW, FLAT_RUNS, GPU_PREFLIGHT, TOUCH_SPI, TOUCH_GENI, TOUCH_SYNC, EC_INFO, TOUCH_FILTER, TOUCH_12M, PEN, SE6_PROBE, DPU_PROBE, DPU_PAIR, MDSS_ROUTE, LIVE_DCVS, LIVE_BO, LIVE_COH, NM_SANDBOX, DPU_HZ, WIFI_PAGING, WIFI_TAIL, WIFI_IPCR, WIFI_QMI, WIFI_W5, WIFI_JOIN, BT_SURVEY, USBC_SURVEY, USBC_PORTS, USBC_RESET, FRAME_TRACE, AUDIO_SURVEY, WIFI_DP, WIFI_UI, WIFI_BURST, NM_PROBE, CA_8BIT, HANDOFF_RETRY, EPSS_RETRY, LIVE_WAKE, TOUCH_FHOP, TOUCH_IRQ, PAR_PERPROC, DISP_REP)
 # D39 #6393. Only the finite D30 value for the late BSD phase is allowed.
 # XNU takes picoseconds here. At 24 MHz this gives 0xd0000 ticks.
 MASKED_BSD = "ml-timeout-interrupt-masked-b"
@@ -661,11 +666,12 @@ def validate_video_options(selected, kernel):
 
 
 def validate_gpu_options(selected, kernel):
-    """Check opt-in scanout, page-table and IFPC support in the selected payload."""
+    """Check opt-in scanout, page-table, IFPC and DCP/swap IOReport support in the selected payload."""
     scan = selected.get(UBWC_SCAN) == "1"
     ttbr = selected.get(GPU_TTBR, "0")
     ifpc = selected.get(GPU_IFPC) == "1"
-    if not scan and ttbr == "0" and not ifpc:
+    disp_rep = DISP_REP in selected
+    if not scan and ttbr == "0" and not ifpc and not disp_rep:
         return
     image = kernel.read_bytes()
     if scan:
@@ -681,6 +687,9 @@ def validate_gpu_options(selected, kernel):
     if ifpc:
         require(b"gk-ifpc\0" in image and b"GMU IFPC active" in image,
                 "selected image lacks A690 GMU IFPC support")
+    if disp_rep:
+        require(b"gk-disp-rep\0" in image and b"GaokunDisplayReport\0" in image,
+                "selected image lacks DCP/swap display IOReport support")
 
 
 def validate_dynamic_island_options(selected, kernel):
@@ -1025,10 +1034,22 @@ def abi(folder):
         else:
             require(not hub_device_defs, "unexpected hub device ABI")
         has_hid_sensors = "_gaokun_hid_sensors_start" in nm
+        has_slpi_als = "_gaokun_slpi_als_poll_start" in nm
         hid_sensor_defs = sorted(
             n for n, _ in defs if "17IOHIDEventService" in n or "10IOHIDEvent" in n
         )
-        if has_hid_sensors:
+        if has_hid_sensors and has_slpi_als:
+            require(
+                len(hid_sensor_defs) == len(set(hid_sensor_defs)) == 61
+                and hashlib.sha256("\n".join(hid_sensor_defs).encode()).hexdigest()
+                == "57bed192c0d0544cf1ca8d6b39c57fc12d139b43f4b7b4e851dd46eea2c5c921"
+                and "__ZTV15GaokunHidSensor" in nm
+                and "__ZTV18GaokunHidSensorBus" in nm
+                and "__ZTV16GaokunSlpiAlsHid" in nm
+                and "__ZTV16GaokunSlpiAlsNub" in nm,
+                "HID event service + SLPI ALS ABI list",
+            )
+        elif has_hid_sensors:
             require(
                 len(hid_sensor_defs) == len(set(hid_sensor_defs)) == 60
                 and hashlib.sha256("\n".join(hid_sensor_defs).encode()).hexdigest()

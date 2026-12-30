@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Host ASan+UBSan harness compiling the real efi/adsp/AdspTrial.c in all three
-// build modes (ADSP-only, SLPI-only, ADSP+SLPI) against mock UEFI + qebspil.
+// Host ASan+UBSan harness compiling the real efi/adsp/AdspTrial.c in all seven
+// non-empty build modes of (GK_HAS_ADSP, GK_HAS_SLPI, GK_HAS_NSP0) against mock UEFI + qebspil.
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -121,9 +121,10 @@ typedef EFI_STATUS (*event_callback_fn)(void);
 static struct pil gMockSlots[MAX_PIL_NUM];
 static const struct pil_type gTypeAdsp = { "qcom,sc8280xp-adsp-pas", {{0,0}, {1,0}} };
 static const struct pil_type gTypeSlpi = { "qcom,sc8280xp-slpi-pas", {{0,0}, {12,0}} };
+static const struct pil_type gTypeNsp0 = { "qcom,sc8280xp-nsp0-pas", {{0,0}, {18,0}} };
 
 static EFI_BOOT_SERVICES *BS;
-static EFI_MEMORY_DESCRIPTOR gMockMap[4];
+static EFI_MEMORY_DESCRIPTOR gMockMap[5];
 static UINTN gMockMapCount;
 static EFI_LOADED_IMAGE_PROTOCOL gMockLoaded;
 static UNIXNU_LOADER_PROTOCOL gMockLoader;
@@ -158,6 +159,7 @@ static EFI_STATUS LibLocateProtocol(EFI_GUID *guid, VOID **out) { return BS->Loc
 static const struct pil_type *pil_types_find(const char *compat) {
     if (strcmp(compat, "qcom,sc8280xp-adsp-pas") == 0) return &gTypeAdsp;
     if (strcmp(compat, "qcom,sc8280xp-slpi-pas") == 0) return &gTypeSlpi;
+    if (strcmp(compat, "qcom,sc8280xp-nsp0-pas") == 0) return &gTypeNsp0;
     return NULL;
 }
 static EFI_STATUS scm_init(void) {
@@ -176,7 +178,7 @@ static struct pil *pil_alloc(const struct pil_type *type) {
     return NULL;
 }
 static EFI_STATUS fw_check(const struct pil_fw *fw) {
-    UINT8 pas = (fw->mem_addr == 0x86c00000u) ? 1 : 12;
+    UINT8 pas = (fw->mem_addr == 0x86c00000u) ? 1 : ((fw->mem_addr == 0x88c00000u) ? 12 : 18);
     return (gFailFwCheckPas == pas) ? EFI_LOAD_ERROR : EFI_SUCCESS;
 }
 static EFI_STATUS pil_prepare(struct pil *pil) {
@@ -212,6 +214,11 @@ static const UINT8 *gAdspFirmwareEnd = gFakeAdsp + sizeof(gFakeAdsp);
 static UINT8 gFakeSlpi[6270976u];
 static const UINT8 *gSlpiFirmware = gFakeSlpi;
 static const UINT8 *gSlpiFirmwareEnd = gFakeSlpi + sizeof(gFakeSlpi);
+#endif
+#if GK_HAS_NSP0
+static UINT8 gFakeNsp0[3571712u];
+static const UINT8 *gNsp0Firmware = gFakeNsp0;
+static const UINT8 *gNsp0FirmwareEnd = gFakeNsp0 + sizeof(gFakeNsp0);
 #endif
 
 /* Include the real production AdspTrial.c with dummy headers satisfied above */
@@ -302,7 +309,7 @@ static void set_opts(const char *s) {
     gMockLoaded.LoadOptionsSize = (UINT32)((n + 1) * sizeof(CHAR16));
 }
 
-static void reset_env(int reserve_adsp, int reserve_slpi) {
+static void reset_env_all(int reserve_adsp, int reserve_slpi, int reserve_nsp0) {
     memset(gMockSlots, 0, sizeof(gMockSlots));
     memset(gMockMap, 0, sizeof(gMockMap));
     gMockMapCount = 0;
@@ -311,6 +318,9 @@ static void reset_env(int reserve_adsp, int reserve_slpi) {
     }
     if (reserve_slpi) {
         gMockMap[gMockMapCount++] = (EFI_MEMORY_DESCRIPTOR){EfiReservedMemoryType, 0, GK_SLPI_BASE, 0, GK_SLPI_SIZE >> 12, 0};
+    }
+    if (reserve_nsp0) {
+        gMockMap[gMockMapCount++] = (EFI_MEMORY_DESCRIPTOR){EfiReservedMemoryType, 0, GK_NSP0_BASE, 0, GK_NSP0_SIZE >> 12, 0};
     }
     gMockMap[gMockMapCount++] = (EFI_MEMORY_DESCRIPTOR){EfiConventionalMemory, 0, 0x90000000ULL, 0, 4096, 0};
     gMockLoader.Revision = UNIXNU_LOADER_REVISION_1;
@@ -340,13 +350,19 @@ static void reset_env(int reserve_adsp, int reserve_slpi) {
     set_opts("gk3=1 gkh=8");
 }
 
+#if !GK_HAS_NSP0
+static void reset_env(int reserve_adsp, int reserve_slpi) {
+    reset_env_all(reserve_adsp, reserve_slpi, 0);
+}
+#endif
+
 static void assert_all_freed(void) {
     assert(gPagesAllocated == gPagesFreed);
     for (UINTN i = 0; i < MAX_PIL_NUM; ++i) assert(gMockSlots[i].type == NULL);
 }
 
 int main(void) {
-#if GK_HAS_ADSP && !GK_HAS_SLPI
+#if GK_HAS_ADSP && !GK_HAS_SLPI && !GK_HAS_NSP0
     /* Mode 1: ADSP-only (100% backward compatible) */
     reset_env(1, 0);
     assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
@@ -377,7 +393,7 @@ int main(void) {
     assert(gBootCalls == 0);
     puts("PASS AdspTrial host mode=(ADSP-only)");
 
-#elif !GK_HAS_ADSP && GK_HAS_SLPI
+#elif !GK_HAS_ADSP && GK_HAS_SLPI && !GK_HAS_NSP0
     /* Mode 2: SLPI-only */
     reset_env(0, 1);
     assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
@@ -432,7 +448,7 @@ int main(void) {
     assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
     puts("PASS AdspTrial host mode=(SLPI-only)");
 
-#elif GK_HAS_ADSP && GK_HAS_SLPI
+#elif GK_HAS_ADSP && GK_HAS_SLPI && !GK_HAS_NSP0
     /* Mode 3: ADSP + SLPI coexistence (ADSP slot 0, SLPI slot 1, single scm_init & single EBS) */
     reset_env(1, 1);
     assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
@@ -529,6 +545,214 @@ int main(void) {
     set_opts(big);
     assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
     puts("PASS AdspTrial host mode=(ADSP+SLPI)");
+
+#elif !GK_HAS_ADSP && !GK_HAS_SLPI && GK_HAS_NSP0
+    /* Mode 4: NSP0-only (speaker-free CDSP0 PAS 18) */
+    reset_env_all(0, 0, 1);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gBootCalls == 1 && gScmInitCalls == 1 && gFinishedCount == 1 && gFinishedPas[0] == 18);
+    assert(gFinishedBase[0] == GK_NSP0_BASE && gFinishedSize[0] == GK_NSP0_SIZE);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-nsp0-pre=0") == 0);
+    assert(strstr(gLastBootArgs, "gk-adsp-pre=") == NULL && strstr(gLastBootArgs, "gk-slpi-pre=") == NULL);
+    assert_all_freed();
+
+    /* Unreserved NSP0 carveout -> rc=2, no EBS callback, boot still succeeds */
+    reset_env_all(1, 1, 0);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gBootCalls == 1 && gFinishedCount == 0 && gEbsFn == NULL);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-nsp0-pre=2") == 0);
+    assert_all_freed();
+
+    /* External FDT -> rc=9, zero SCM calls */
+    reset_env_all(0, 0, 1);
+    gMockTables[0].VendorGuid = (EFI_GUID)EFI_DTB_TABLE_GUID;
+    gMockTables[0].VendorTable = (VOID *)(uintptr_t)0x1234;
+    gMockSystem.NumberOfTableEntries = 1;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gScmInitCalls == 0 && gFinishedCount == 0);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-nsp0-pre=9") == 0);
+
+    /* Reject manual gk-nsp0-pre= spoofing */
+    reset_env_all(0, 0, 1);
+    set_opts("gk3=1 gk-nsp0-pre=0");
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    assert(gBootCalls == 0);
+
+    /* Size mismatch -> rc=5, cleans slot cleanly */
+    reset_env_all(0, 0, 1);
+    gNsp0FirmwareEnd = gFakeNsp0 + 1024;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 0 && strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-nsp0-pre=5") == 0);
+    gNsp0FirmwareEnd = gFakeNsp0 + sizeof(gFakeNsp0);
+    assert_all_freed();
+
+    /* Exact 935 B boundary: 921+14==935 PASS, 922+14==936 FAIL */
+    char big[930];
+    memset(big, 'n', 921); big[921] = '\0';
+    reset_env_all(0, 0, 1);
+    set_opts(big);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(strlen(gLastBootArgs) == 935);
+    assert_all_freed();
+
+    memset(big, 'n', 922); big[922] = '\0';
+    reset_env_all(0, 0, 1);
+    set_opts(big);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    puts("PASS AdspTrial host mode=(NSP0-only)");
+
+#elif GK_HAS_ADSP && !GK_HAS_SLPI && GK_HAS_NSP0
+    /* Mode 5: ADSP + NSP0 coexistence */
+    reset_env_all(1, 0, 1);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gBootCalls == 1 && gScmInitCalls == 1 && gFinishedCount == 2);
+    assert(gFinishedPas[0] == 1 && gFinishedBase[0] == GK_ADSP_BASE && gFinishedSize[0] == GK_ADSP_SIZE);
+    assert(gFinishedPas[1] == 18 && gFinishedBase[1] == GK_NSP0_BASE && gFinishedSize[1] == GK_NSP0_SIZE);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-nsp0-pre=0") == 0);
+    assert_all_freed();
+
+    /* NSP0 failures (rc=2/5/6/7) never affect ADSP slot 0 */
+    reset_env_all(1, 0, 0);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 1 && gFinishedPas[0] == 1);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-nsp0-pre=2") == 0);
+    assert_all_freed();
+
+    reset_env_all(1, 0, 1);
+    gFailFwCheckPas = 18;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 1 && gFinishedPas[0] == 1);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-nsp0-pre=5") == 0);
+    assert_all_freed();
+
+    reset_env_all(1, 0, 1);
+    gFailAllocPagesAt = 2;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 1 && gFinishedPas[0] == 1);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-nsp0-pre=6") == 0);
+    assert_all_freed();
+
+    reset_env_all(1, 0, 1);
+    gFailPilPreparePas = 18;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 1 && gFinishedPas[0] == 1);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-nsp0-pre=7") == 0);
+    assert_all_freed();
+
+    /* ADSP failure frees slot 0 before NSP0 allocates -> NSP0 takes slot 0 & still boots */
+    reset_env_all(1, 0, 1);
+    gFailPilPreparePas = 1;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 1 && gFinishedPas[0] == 18);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=7 gk-nsp0-pre=0") == 0);
+    assert_all_freed();
+
+    /* EBS failure cleans both slots -> 8/8 */
+    reset_env_all(1, 0, 1);
+    gFailEbsReg = 1;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 0 && strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=8 gk-nsp0-pre=8") == 0);
+    assert_all_freed();
+
+    /* Exact 935 B boundary: 907+28==935 PASS, 908+28==936 FAIL */
+    char big[930];
+    memset(big, 'd', 907); big[907] = '\0';
+    reset_env_all(1, 0, 1);
+    set_opts(big);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(strlen(gLastBootArgs) == 935);
+    assert_all_freed();
+
+    memset(big, 'd', 908); big[908] = '\0';
+    reset_env_all(1, 0, 1);
+    set_opts(big);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    puts("PASS AdspTrial host mode=(ADSP+NSP0)");
+
+#elif !GK_HAS_ADSP && GK_HAS_SLPI && GK_HAS_NSP0
+    /* Mode 6: SLPI + NSP0 coexistence */
+    reset_env_all(0, 1, 1);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gBootCalls == 1 && gScmInitCalls == 1 && gFinishedCount == 2);
+    assert(gFinishedPas[0] == 12 && gFinishedPas[1] == 18);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-slpi-pre=0 gk-nsp0-pre=0") == 0);
+    assert_all_freed();
+
+    reset_env_all(0, 1, 1);
+    gFailPilPreparePas = 12;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 1 && gFinishedPas[0] == 18);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-slpi-pre=7 gk-nsp0-pre=0") == 0);
+    assert_all_freed();
+    puts("PASS AdspTrial host mode=(SLPI+NSP0)");
+
+#elif GK_HAS_ADSP && GK_HAS_SLPI && GK_HAS_NSP0
+    /* Mode 7: Full 3-slot coexistence (ADSP slot 0, SLPI slot 1, NSP0 slot 2) */
+    reset_env_all(1, 1, 1);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gBootCalls == 1 && gScmInitCalls == 1 && gFinishedCount == 3);
+    assert(gFinishedPas[0] == 1 && gFinishedBase[0] == GK_ADSP_BASE && gFinishedSize[0] == GK_ADSP_SIZE);
+    assert(gFinishedPas[1] == 12 && gFinishedBase[1] == GK_SLPI_BASE && gFinishedSize[1] == GK_SLPI_SIZE);
+    assert(gFinishedPas[2] == 18 && gFinishedBase[2] == GK_NSP0_BASE && gFinishedSize[2] == GK_NSP0_SIZE);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-slpi-pre=0 gk-nsp0-pre=0") == 0);
+    assert_all_freed();
+
+    /* Middle slot (SLPI) failure releases slot 1 BEFORE NSP0 allocates so NSP0 packs into slot 1 with zero NULL hole */
+    reset_env_all(1, 1, 1);
+    gFailPilPreparePas = 12;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 2 && gFinishedPas[0] == 1 && gFinishedPas[1] == 18);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-slpi-pre=7 gk-nsp0-pre=0") == 0);
+    assert_all_freed();
+
+    /* NSP0 failure leaves ADSP + SLPI intact */
+    reset_env_all(1, 1, 1);
+    gFailPilPreparePas = 18;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 2 && gFinishedPas[0] == 1 && gFinishedPas[1] == 12);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=0 gk-slpi-pre=0 gk-nsp0-pre=7") == 0);
+    assert_all_freed();
+
+    /* EBS registration failure cleans all 3 slots -> 8/8/8 */
+    reset_env_all(1, 1, 1);
+    gFailEbsReg = 1;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gFinishedCount == 0 && strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=8 gk-slpi-pre=8 gk-nsp0-pre=8") == 0);
+    assert_all_freed();
+
+    /* External FDT skips all 3 -> 9/9/9 */
+    reset_env_all(1, 1, 1);
+    gMockTables[0].VendorGuid = (EFI_GUID)EFI_DTB_TABLE_GUID;
+    gMockTables[0].VendorTable = (VOID *)(uintptr_t)0x9999;
+    gMockSystem.NumberOfTableEntries = 1;
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(gScmInitCalls == 0 && gFinishedCount == 0);
+    assert(strcmp(gLastBootArgs, "gk3=1 gkh=8 gk-adsp-pre=9 gk-slpi-pre=9 gk-nsp0-pre=9") == 0);
+
+    /* Reject manual spoofing of any of the 3 markers */
+    reset_env_all(1, 1, 1);
+    set_opts("gk3=1 gk-adsp-pre=0");
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    set_opts("gk3=1 gk-slpi-pre=0");
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    set_opts("gk3=1 gk-nsp0-pre=0");
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    assert(gBootCalls == 0 && gScmInitCalls == 0);
+
+    /* Exact 935 B boundary for 42 B triple handoff: 893+42==935 PASS, 894+42==936 FAIL */
+    char big[930];
+    memset(big, 't', 893); big[893] = '\0';
+    reset_env_all(1, 1, 1);
+    set_opts(big);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_SUCCESS);
+    assert(strlen(gLastBootArgs) == 935);
+    assert_all_freed();
+
+    memset(big, 't', 894); big[894] = '\0';
+    reset_env_all(1, 1, 1);
+    set_opts(big);
+    assert(AdspEntry((EFI_HANDLE)1, &gMockSystem) == EFI_INVALID_PARAMETER);
+    puts("PASS AdspTrial host mode=(ADSP+SLPI+NSP0)");
 #endif
     return 0;
 }

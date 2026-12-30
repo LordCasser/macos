@@ -22,6 +22,10 @@ public:
     static IOHIDEvent *temperatureEvent(uint64_t timeStamp, IOHIDFixed temperature, IOOptionBits options = 0);
     static IOHIDEvent *powerEvent(uint64_t timeStamp, int64_t measurement, uint32_t type,
                                   uint32_t subType = 0, IOOptionBits options = 0);
+    static IOHIDEvent *ambientLightSensorEvent(uint64_t timeStamp, uint32_t level,
+                                               uint32_t ch0 = 0, uint32_t ch1 = 0,
+                                               uint32_t ch2 = 0, uint32_t ch3 = 0,
+                                               IOOptionBits options = 0);
 };
 
 typedef uint32_t IOHIDEventType;

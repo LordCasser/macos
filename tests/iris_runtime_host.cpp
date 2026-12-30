@@ -120,7 +120,8 @@ static std::atomic<unsigned> starts{0};
 int cycle(bool &thermalHold) {
     ++starts;
     const int refused=nextStart.exchange(0);
-    thermalHold=refused==1;
+    thermalHold=refused==1 || refused==3;
+    if (refused==3) return kVideoBudgetHold;
     if (refused) return kVideoThermalHold;
     qcom_iris_vpu_io io{nullptr,fakeRead,fakeWrite,delay};
     memset(bytes,0,sizeof(bytes));
@@ -223,15 +224,21 @@ int main(int argc, char **argv) {
         for(unsigned n=0;n<12;++n)assert(qcom_iris_core_get(core)==-EAGAIN);
         assert(starts==1 && owner.cycles==0);
         until([]{return mach_absolute_time()>=owner.retryAt;});
-        assert(starts==1 && !qcom_iris_core_get(core));
-        assert(starts==2 && owner.cycles==1 && !owner.result && !owner.retryAt);
+        nextStart.store(3);
+        assert(qcom_iris_core_get(core)==-EAGAIN);
+        assert(owner.result==kVideoBudgetHold && !owner.running && !owner.starting);
+        assert(QcomIrisDeviceReady() && !owner.fault && !owner.maps && !owner.bytes);
+        for(unsigned n=0;n<12;++n) assert(qcom_iris_core_get(core)==-EAGAIN);
+        until([]{return mach_absolute_time()>=owner.retryAt;});
+        assert(starts==2 && !qcom_iris_core_get(core));
+        assert(starts==3 && owner.cycles==1 && !owner.result && !owner.retryAt);
         qcom_iris_core_put(core);
         until([]{return !owner.running && !owner.winding;});
         assert(!owner.fault && reclaimed==1 && !owner.maps && !core->usage);
         // An unrelated return with the same number must still quarantine.
         nextStart.store(2);
         assert(qcom_iris_core_get(core)==-EIO);
-        assert(!QcomIrisDeviceReady() && owner.fault==102 && starts==3);
+        assert(!QcomIrisDeviceReady() && owner.fault==102 && starts==4);
         IOLockUnlock(lock);
         puts("PASS pre-power thermal refusal, bounded re-open and unrelated fault quarantine");
         return 0;

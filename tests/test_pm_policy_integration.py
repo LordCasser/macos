@@ -762,6 +762,7 @@ void gaokun_ifpc_idle_tick(bool panelOff) {
     ++gIfpcIdleTicks;
     if (panelOff) ++gIfpcPanelOffTicks;
 }
+uint32_t gaokun_ifpc_sleep_cap_ms(bool) { return 0u; }
 }
 namespace gaokun {
 static bool dcvsBudget(const Rsc &, const Device &, unsigned lv) { return lv >= 1u && lv <= 6u; }

@@ -20,13 +20,25 @@ def run(file, log, force=None, pair_stats=None):
     rc,w,h,n=map(int,re.search(r"create=(-?\d+) (\d+)x(\d+) n=(\d+)",data).groups())
     require(rc==0 and n>0 and n<=900 and 128<=w<=4096 and 128<=h<=4096, "unverified create")
     end=fields(next(v for v in data.splitlines() if v.startswith('finish=')))
-    require(end["hardware"]==1 and end["finish"]==0 and end["errors"]==0 and
+    low="\nlow=1 " in data
+    if low:
+        require(end["hardware"]==1 or
+                (end["hardware"]==-1 and data.splitlines().count("hw_query=-12900 present=0")==2),
+                "RTVC must not return an explicit false hardware flag")
+        require(not pair_stats and cfg and "rt_proof=1" in data and
+                f"low=1 id=com.apple.videotoolbox.videoencoder.{codec}.rtvc\n" in data,
+                "expected the Apple RTVC wrapper and an isolated hardware counter run")
+    require((low or end["hardware"]==1) and end["finish"]==0 and end["errors"]==0 and
             n==end["received"]==end["sent"] and end["bytes"]==file.stat().st_size,
             "VT hardware property, callbacks, timestamps or byte count")
     board=pair_stats.read_text() if pair_stats else data
     snapshots=[fields(v) for v in board.splitlines() if v.startswith("GK3AVC ")]
     require(len(snapshots)>=2,"need before and after board counters")
     first,last=snapshots[0],snapshots[-1]
+    if low:
+        report=[tuple(map(int,m)) for m in re.findall(r"^GK3AVC .*? dpb=(\d+)/(\d+)/(\d+)/(\d+)",data,re.M)]
+        require(len(report)==len(snapshots) and report[-1][3]-report[0][3]==n,
+                "missing driver reference-buffer reports")
     total=n
     if pair_stats:
         require(cfg and force is None and not first["arp"] and "exits=0,0" in board,
@@ -60,8 +72,8 @@ def run(file, log, force=None, pair_stats=None):
         require(0<=force<n and force in keys and types[force]=="I", "forced frame not independently decodable")
         counters=[tuple(map(int,m)) for m in re.findall(r"^GK3AVC .*? keys=(\d+)/(\d+)/(\d+)",data,re.M)]
         require(len(counters)==len(counts) and counters[-1][0]>counters[0][0] and
-                all(counters[-1][j]-counters[0][j]==1 for j in (1,2)),
-                "expected one force request and one HFI command")
+                all((counters[-1][j]-counters[0][j]>=1 if low else counters[-1][j]-counters[0][j]==1) for j in (1,2)),
+                "expected force request and HFI command")
     expected_range={34323076:"tv",34323066:"pc"}.get(last["fmt"])  # 420v/420f printed as hex
     if pair_stats:
         # fmt is the most recent lookup on either stream. Use each
@@ -93,7 +105,8 @@ def run(file, log, force=None, pair_stats=None):
             if dec.poll() is None:
                 dec.kill()
     require(yerr<10 and cerr<12,f"rotation, stale frames, or luma/chroma mismatch {yerr}/{cerr}")
-    print(f"PASS {codec} VT hardware=1 {w}x{h} frames={n} I={types.count('I')} P={types.count('P')} "
+    proof="RTVC + Gen1 DPB counts" if low else "VT hardware=1"
+    print(f"PASS {codec} {proof} {w}x{h} frames={n} I={types.count('I')} P={types.count('P')} "
           f"Ymax={yerr:g} UVmax={cerr} size={end['bytes']} range={expected_range} force={force} arp=0")
 
 

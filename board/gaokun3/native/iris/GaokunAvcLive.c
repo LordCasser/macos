@@ -69,6 +69,7 @@ int gk_avc_setup(const struct gk_gen1_channel *c,const struct qcom_iris_buffer_q
         ctl->address>=gk_enc_base+gk_enc_slots*gk_enc_stride) return -EINVAL;
     const bool hevc=q->codec==QcomIrisCodecHevc;
     if (hevc && ctl->profile!=0) return -EINVAL;
+    if (ctl->max_qp && (!hevc || ctl->max_qp!=32 || !ctl->full || !ctl->range_set)) return -EINVAL;
     const uint32_t rate=HFI_RATE_CONTROL_CBR_CFR;
     // venus/venc.c: one means every I picture is a random access point.
     const uint32_t idrPeriod=1;
@@ -81,6 +82,19 @@ int gk_avc_setup(const struct gk_gen1_channel *c,const struct qcom_iris_buffer_q
         hfi_gen1_set_property(s,HFI_PROPERTY_PARAM_VENC_RATE_CONTROL,&rate,sizeof(rate)) ||
         gk_avc_adjust(c,ctl) ||
         hfi_gen1_set_property(s,HFI_PROPERTY_CONFIG_VENC_IDR_PERIOD,&idrPeriod,sizeof(idrPeriod))) return -EIO;
+    if (ctl->max_qp) {
+        // Linux iris_hfi_gen1_command.c packs the same QP for I/P/B.
+        // Our property writer copies the wire struct directly. Only the
+        // full-range HEVC display profile requests this bound before LOAD.
+        _Static_assert(sizeof(struct hfi_quantization_range_v2)==64,"Gen1 QP ABI");
+        const struct hfi_quantization_range_v2 range={
+            .min_qp={.qp_packed=0x121212,.layer_id=0xff,.enable=7},
+            .max_qp={.qp_packed=ctl->max_qp*0x010101u,.layer_id=0xff,.enable=7}
+        };
+        if (hfi_gen1_set_property(s,HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2,&range,sizeof(range)))
+            return -EIO;
+        gk_avc_add(GkRtQuality,1);
+    }
     if (ctl->range_set) {
         const struct hfi_video_signal_metadata color={
             .enable=1,.video_format=HFI_VIDEO_FORMAT_UNSPECIFIED,.video_full_range=ctl->full};

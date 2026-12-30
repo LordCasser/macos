@@ -1309,6 +1309,12 @@ struct SlpiSnapshot {
     int32_t  alsAcc = -1;
     char     alsName[32]{};
     char     crashText[64]{};
+    uint32_t hidState = 0U;
+    uint32_t hidTx = 0U;
+    uint32_t hidCopy = 0U;
+    uint32_t hidSetProps = 0U;
+    uint32_t hidReportIntervalUs = 0U;
+    int32_t  hidLastLux = -1;
 };
 
 inline int formatSlpiInfo(const SlpiSnapshot &s, char *out, size_t cap) {
@@ -1344,6 +1350,15 @@ inline int formatSlpiInfo(const SlpiSnapshot &s, char *out, size_t cap) {
             " sv=%x/%u/%u/%u/%x/%x/%x/%x",
             s.smmuDiagFlags, s.smmuDiagMatches, s.smmuDiagUsers, s.smmuDiagNested,
             s.smmuDiagAttr, s.smmuDiagAttr2, s.smmuDiagSmr, s.smmuDiagS2cr);
+        if (extra <= 0 || static_cast<size_t>(n + extra) >= cap) return 0;
+        n += extra;
+    }
+    if (s.hidState != 0U) {
+        const int extra = snprintf(
+            out + n, cap - static_cast<size_t>(n),
+            " hid=%u/tx%u/cp%u/sp%u/ri%u/l%d",
+            s.hidState, s.hidTx, s.hidCopy, s.hidSetProps,
+            s.hidReportIntervalUs, s.hidLastLux);
         if (extra <= 0 || static_cast<size_t>(n + extra) >= cap) return 0;
         n += extra;
     }

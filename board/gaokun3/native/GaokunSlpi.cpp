@@ -28,6 +28,7 @@
 #include "GaokunFirmwareFile.h"
 #include "GaokunIpcc.h"
 #include "GaokunSlpi.h"
+#include "GaokunSlpiAlsModel.h"
 #include "GaokunSlpiDma.h"
 #include "GaokunSlpiQmi.h"
 #include "GaokunSlpiVfs.h"
@@ -41,6 +42,18 @@ extern "C" {
 extern volatile int native_owner_data_stage;
 void gaokun_slpi_start(void);
 int gaokun_slpi_info_read(char *out, size_t cap);
+bool gaokun_slpi_als_ready(void);
+bool gaokun_slpi_als_read_sample(gaokun::slpi_als::AlsSample *out);
+__attribute__((weak)) void gaokun_slpi_als_get_diag(
+    uint32_t *state, uint32_t *tx, uint32_t *cp,
+    uint32_t *sp, uint32_t *ri, int32_t *lux) {
+    if (state) *state = 0U;
+    if (tx) *tx = 0U;
+    if (cp) *cp = 0U;
+    if (sp) *sp = 0U;
+    if (ri) *ri = 0U;
+    if (lux) *lux = -1;
+}
 }
 
 namespace {
@@ -67,6 +80,8 @@ uint32_t     gIrqCount     = 0U;
 uint32_t     gPending      = 0U;
 IOLock      *gSnapLock     = nullptr;
 SlpiSnapshot gPublished{};
+gaokun::slpi_als::AlsSample gAlsLive{};
+volatile uint32_t gAlsLiveReady = 0U;
 
 struct SmemWindow {
     IOMemoryMap *map = nullptr;
@@ -124,6 +139,9 @@ struct SlpiRuntime {
     uint8_t *dmaVa = nullptr;
     uint64_t dmaAddr = 0ULL;
     uint64_t frpcDeadlineMs = 0ULL;
+    uint32_t lastAlsMeasCnt = 0U;
+    uint64_t lastAlsSampleMs = 0ULL;
+    uint64_t lastAlsSampleAbs = 0ULL;
 
     volatile uint8_t *smemVa = nullptr;
     QcomSmem          smem{};
@@ -371,9 +389,24 @@ void publishSnapshot(SlpiRuntime *rt) {
     strlcpy(s.alsName, tr.alsAttr.name, sizeof(s.alsName));
     strlcpy(s.crashText, rt->crashText, sizeof(s.crashText));
 
+    gaokun::slpi_als::AlsSample als{};
+    als.seq = rt->lastAlsMeasCnt;
+    als.milliLux = tr.alsMilliLux;
+    als.rawClearMilli = (tr.alsChannelCount > 1U && tr.alsChannelCount <= gaokun::slpi_qmi::kMaxChannels)
+                            ? tr.alsChannels[1]
+                            : -1;
+    als.accuracy = tr.alsMeasCnt ? static_cast<int32_t>(tr.alsStatus) : -1;
+    als.sampleMs = rt->lastAlsSampleMs;
+    als.sampleAbs = rt->lastAlsSampleAbs;
+    als.fault = (rt->error != 0);
+
     IOLockLock(lk);
     gPublished = s;
+    gAlsLive = als;
     IOLockUnlock(lk);
+    __atomic_store_n(&gAlsLiveReady,
+                     (!als.fault && als.seq != 0U && als.milliLux >= 0) ? 1U : 0U,
+                     __ATOMIC_RELEASE);
 }
 
 int sendIpcrtrRaw(SlpiRuntime *rt, const uint8_t *pkt, uint32_t len) {
@@ -840,6 +873,11 @@ void slpiWorker(void *param, wait_result_t) {
         (void)tryLoadVerifiedPack(rt, nowMs);
         stepFastRpc(rt, nowMs);
         rt->ssc.tick(rt->qrtr, nowMs, rt->qmiSdu, static_cast<uint32_t>(sizeof(rt->qmiSdu)), sendQmi);
+        if (rt->ssc.tracker.alsMeasCnt != rt->lastAlsMeasCnt) {
+            rt->lastAlsMeasCnt = rt->ssc.tracker.alsMeasCnt;
+            rt->lastAlsSampleMs = nowMs;
+            rt->lastAlsSampleAbs = mach_absolute_time();
+        }
         if (rt->ipcrtrUp && rt->qrtrTx.count > 0U) {
             (void)rt->qrtrTx.flush([&](const uint8_t *p, uint32_t n) {
                 return sendIpcrtrRaw(rt, p, n);
@@ -913,5 +951,23 @@ extern "C" int gaokun_slpi_info_read(char *out, size_t cap) {
     IOLockLock(lk);
     local = gPublished;
     IOLockUnlock(lk);
+    gaokun_slpi_als_get_diag(&local.hidState, &local.hidTx, &local.hidCopy,
+                             &local.hidSetProps, &local.hidReportIntervalUs,
+                             &local.hidLastLux);
     return formatSlpiInfo(local, out, cap);
+}
+
+extern "C" bool gaokun_slpi_als_ready(void) {
+    return __atomic_load_n(&gAlsLiveReady, __ATOMIC_ACQUIRE) != 0U;
+}
+
+extern "C" bool gaokun_slpi_als_read_sample(gaokun::slpi_als::AlsSample *out) {
+    if (!out) return false;
+    *out = gaokun::slpi_als::AlsSample{};
+    IOLock *lk = __atomic_load_n(&gSnapLock, __ATOMIC_ACQUIRE);
+    if (!lk) return false;
+    IOLockLock(lk);
+    *out = gAlsLive;
+    IOLockUnlock(lk);
+    return !out->fault && out->seq != 0U && out->milliLux >= 0;
 }

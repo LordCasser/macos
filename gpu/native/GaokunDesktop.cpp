@@ -22,6 +22,7 @@
 #include <sys/errno.h>
 #if GK3_MAIN
 #include <mach/mach_time.h>
+#include <sys/sysctl.h>
 #include "GaokunCache.h"
 #include "GaokunPreflight.h"
 #include "GaokunNativeMetal.h"
@@ -126,7 +127,7 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
     ifpc::BurstLeaseStats ifpcStats{};
     gaokun_ifpc_stats(&ifpcStats);
     const bool showIfpc = (ifpcStats.active || ifpcStats.sets || ifpcStats.errs);
-    auto *dict = OSDictionary::withCapacity(showIfpc ? 12 : 4);
+    auto *dict = OSDictionary::withCapacity(showIfpc ? 13 : 4);
     if (!dict) return;
     auto putNum = [&](const char *key, uint64_t val, unsigned bits) {
         if (auto *num = OSNumber::withNumber(val, bits)) {
@@ -142,6 +143,7 @@ void publishPerfStats(unsigned busyPct, bool busyValid, uint32_t recoveries, uin
     if (showIfpc) {
         putNum("GaokunIfpcActive", ifpcStats.active, 32);
         putNum("GaokunIfpcOobHeld", ifpcStats.oobHeld, 32);
+        putNum("GaokunIfpcHoldMs", ifpcStats.idleHoldoffMs, 32);
         putNum("GaokunIfpcSets", ifpcStats.sets, 32);
         putNum("GaokunIfpcClears", ifpcStats.clears, 32);
         putNum("GaokunIfpcGxOff", ifpcStats.gxWasOff, 32);
@@ -675,6 +677,21 @@ extern "C" unsigned gaokun_idle_frames_sample(char (*rows)[96],bool desktopReady
     return 2;
 }
 #include "GaokunGpuTelemetry.inc"
+namespace {
+int gaokun_dcvs_input_lv_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = int(gaokun_dcvs_get_input_floor()), changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (error || !changed) return error;
+    if (value < int(gaokun::dcvs::floorLevel) ||
+        value > int(gaokun::dcvs::kMaxInputFloorLv))
+        return EINVAL;
+    return gaokun_dcvs_set_input_floor(unsigned(value)) ? 0 : EINVAL;
+}
+SYSCTL_PROC(_kern, OID_AUTO, gaokun_dcvs_input_lv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, gaokun_dcvs_input_lv_sysctl, "I",
+            "A690 DCVS HID input floor OPP level (1=270 MHz default, 2..3=80 ms hold, 4=380 ms legacy)");
+} // namespace
 #endif
 extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
     auto *s=__atomic_load_n(&gaokun::published,__ATOMIC_ACQUIRE);
@@ -683,8 +700,10 @@ extern "C" void gaokun_gpu_sample(char (*rows)[96]) {
 #if GK3_MAIN
     // A missed try-lock is an unavailable sample, not a GPU reset.
     if(s && !valid) {
-        snprintf(rows[0],96,"GPU WS=%u images=%x probeMiss=1 irq=%u",
-            gk_ws_map_pid,gk_ws_map_bits,s->platform->events.first);
+        const auto &e=s->platform->events;
+        snprintf(rows[0],96,"GPU WS=%u images=%x probeMiss=1 irq=%u raw=%x empty=%u",
+            gk_ws_map_pid,gk_ws_map_bits,e.first,__atomic_load_n(&e.fatalStatus,__ATOMIC_ACQUIRE),
+            __atomic_load_n(&e.emptyIrqs,__ATOMIC_RELAXED));
     } else
 #else
     (void)valid;

@@ -121,6 +121,7 @@ def modules(tree, out, cc):
     cover_links = {}
     board_hid = None
     hid_sensors = None
+    slpi_als = None
     if kind == "stable":
         extra.extend(port.objects(tree, out, cc, includes))
         # FrameTrace bridge: only the unified stable kernel has GK3_MAIN and
@@ -190,6 +191,7 @@ def modules(tree, out, cc):
                 compile_obj(SOURCE / "GaokunPmPolicy.cpp"),
                 compile_obj(SOURCE / "GaokunDpuPcc.cpp"),
                 compile_obj(SOURCE / "GaokunThermal.cpp", True),
+                compile_obj(SOURCE / "GaokunDisplayReport.cpp", True),
                 compile_obj(out / "GaokunButtons.cpp"),
                 compile_obj(out / "GaokunRtc.cpp"),
                 compile_obj(SOURCE / "GaokunCoverPhy.cpp"),
@@ -218,7 +220,8 @@ def modules(tree, out, cc):
         extra.append(compile_obj(audio_service,True))
         board_hid = compile_obj(SOURCE / "GaokunBoardHid.cpp", True)
         hid_sensors = compile_obj(SOURCE / "GaokunHidSensors.cpp", True)
-        extra.append(hid_sensors)
+        slpi_als = compile_obj(SOURCE / "GaokunSlpiAls.cpp", True)
+        extra.extend([hid_sensors, slpi_als])
         probe = (out / "GaokunWifiProbe.o").read_bytes()
         # W2 (gaokun-wifi=2) permits strictly reversible temporary ATU0 programming;
         # require the restore path whenever ATU0 verification is compiled in.
@@ -266,6 +269,7 @@ def modules(tree, out, cc):
         cover=cover_links,
         gpu_client=gpu_client,
         hid_sensors=hid_sensors,
+        slpi_als=slpi_als,
     )
     return [
         driver,
@@ -309,6 +313,7 @@ def xnu_base_patches(*, assertions=False):
             "05-macos-lockdown-mode-state-public.patch",
             "native-isa.patch",
             "sleh-irq-null-guard.patch",
+            "necp-signing-identifier.patch",
             "native-journal.patch",
             "platform-transition.patch",
             "platform-serial-string.patch",

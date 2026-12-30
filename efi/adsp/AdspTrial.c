@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Optional UniXNU EFI application. Use the qebspil implementation on
-// board-owned ADSP and/or SLPI, with normal firmware authentication.
+// board-owned ADSP, SLPI, and/or NSP0 (CDSP0), with normal firmware auth.
 // No public FDT, global boot hook, PAS stop, or change to the XNU loader.
 #include <efi.h>
 #include <efilib.h>
@@ -15,12 +15,16 @@
 #ifndef GK_HAS_SLPI
 #define GK_HAS_SLPI 0
 #endif
-#if !GK_HAS_ADSP && !GK_HAS_SLPI
-#error "Enable at least one of GK_HAS_ADSP or GK_HAS_SLPI"
+#ifndef GK_HAS_NSP0
+#define GK_HAS_NSP0 0
+#endif
+#if !GK_HAS_ADSP && !GK_HAS_SLPI && !GK_HAS_NSP0
+#error "Enable at least one of GK_HAS_ADSP, GK_HAS_SLPI, or GK_HAS_NSP0"
 #endif
 
 #define GK_ADSP_FW_BYTES 12950508u
 #define GK_SLPI_FW_BYTES 6270976u
+#define GK_NSP0_FW_BYTES 3571712u
 #define GK_MAX_BOOT_ARGS 935u
 
 #ifndef GK_ADSP_TRIAL_HOST_TEST
@@ -32,6 +36,10 @@ extern const UINT8 gAdspFirmwareEnd[];
 extern const UINT8 gSlpiFirmware[];
 extern const UINT8 gSlpiFirmwareEnd[];
 #endif
+#if GK_HAS_NSP0
+extern const UINT8 gNsp0Firmware[];
+extern const UINT8 gNsp0FirmwareEnd[];
+#endif
 #endif
 
 static EFI_GUID loaderGuid = UNIXNU_LOADER_PROTOCOL_GUID;
@@ -40,21 +48,34 @@ static EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
 static EFI_EVENT event;
 static struct pil *adsp;
 static struct pil *slpi;
+static struct pil *nsp0;
 static BOOLEAN finished;
 static BOOLEAN scm_ready;
 static CHAR16 arguments[1024];
 static CHAR16 kernel[] = L"\\EFI\\UniXNU\\Payloads\\kernel-rw2.macho";
-#if GK_HAS_ADSP && GK_HAS_SLPI
-static CHAR16 handoff[] = L" gk-adsp-pre=0 gk-slpi-pre=0";
-#define GK_ADSP_DIGIT_IDX 13u
-#define GK_SLPI_DIGIT_IDX 27u
-#elif GK_HAS_ADSP
-static CHAR16 handoff[] = L" gk-adsp-pre=0";
+#if GK_HAS_ADSP
+#define GK_ADSP_HANDOFF L" gk-adsp-pre=0"
 #define GK_ADSP_DIGIT_IDX 13u
 #else
-static CHAR16 handoff[] = L" gk-slpi-pre=0";
-#define GK_SLPI_DIGIT_IDX 13u
+#define GK_ADSP_HANDOFF L""
 #endif
+#if GK_HAS_SLPI
+#define GK_SLPI_HANDOFF L" gk-slpi-pre=0"
+#define GK_SLPI_DIGIT_IDX ((GK_HAS_ADSP ? 14u : 0u) + 13u)
+#else
+#define GK_SLPI_HANDOFF L""
+#endif
+#if GK_HAS_NSP0
+#define GK_NSP0_HANDOFF L" gk-nsp0-pre=0"
+#define GK_NSP0_DIGIT_IDX (((GK_HAS_ADSP ? 14u : 0u) + (GK_HAS_SLPI ? 14u : 0u)) + 13u)
+#else
+#define GK_NSP0_HANDOFF L""
+#endif
+static CHAR16 handoff[] = GK_ADSP_HANDOFF GK_SLPI_HANDOFF GK_NSP0_HANDOFF;
+_Static_assert(ARRAY_SIZE(handoff) - 1u ==
+                   (UINTN)((GK_HAS_ADSP ? 14u : 0u) + (GK_HAS_SLPI ? 14u : 0u) +
+                           (GK_HAS_NSP0 ? 14u : 0u)),
+               "handoff token length invariant");
 #ifndef GK_ADSP_TRIAL_HOST_TEST
 EFI_BOOT_SERVICES *BS;
 
@@ -165,6 +186,7 @@ static UINT16 prepare_slot(const char *compat, UINT8 expected_pas,
 
 static void cleanup(void) {
     if (event) { BS->CloseEvent(event); event=NULL; }
+    release_slot(&nsp0);
     release_slot(&slpi);
     release_slot(&adsp);
     finished=FALSE;
@@ -177,6 +199,7 @@ EFI_STATUS EFIAPI AdspEntry(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     event=NULL;
     adsp=NULL;
     slpi=NULL;
+    nsp0=NULL;
     finished=FALSE;
     scm_ready=FALSE;
     EFI_LOADED_IMAGE_PROTOCOL *loaded=NULL;
@@ -196,6 +219,9 @@ EFI_STATUS EFIAPI AdspEntry(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
 #endif
 #if GK_HAS_SLPI
     if (has_arg_prefix(arguments,n,L"gk-slpi-pre=",12)) return EFI_INVALID_PARAMETER;
+#endif
+#if GK_HAS_NSP0
+    if (has_arg_prefix(arguments,n,L"gk-nsp0-pre=",12)) return EFI_INVALID_PARAMETER;
 #endif
     if (EFI_ERROR(LibLocateProtocol(&loaderGuid,(VOID **)&loader)) || !loader || !loader->Boot ||
         (loader->Revision!=UNIXNU_LOADER_REVISION && loader->Revision!=UNIXNU_LOADER_REVISION_1))
@@ -220,7 +246,14 @@ EFI_STATUS EFIAPI AdspEntry(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         prepare_slot("qcom,sc8280xp-slpi-pas",12,GK_SLPI_BASE,GK_SLPI_SIZE,
                      gSlpiFirmware,gSlpiFirmwareEnd,GK_SLPI_FW_BYTES,&slpi);
 #endif
-    if (adsp || slpi) {
+#if GK_HAS_NSP0
+    // Always prepare NSP0 (CDSP0, PAS 18) last so any NSP0 failure releases
+    // only NSP0 without affecting ADSP, SLPI, or boot.
+    UINT16 rc_nsp0=external ? 9 :
+        prepare_slot("qcom,sc8280xp-nsp0-pas",18,GK_NSP0_BASE,GK_NSP0_SIZE,
+                     gNsp0Firmware,gNsp0FirmwareEnd,GK_NSP0_FW_BYTES,&nsp0);
+#endif
+    if (adsp || slpi || nsp0) {
         if (EFI_ERROR(event_register_late_ebs_callback(&event,late))) {
             cleanup();
 #if GK_HAS_ADSP
@@ -229,6 +262,9 @@ EFI_STATUS EFIAPI AdspEntry(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
 #if GK_HAS_SLPI
             if (rc_slpi==0) rc_slpi=8;
 #endif
+#if GK_HAS_NSP0
+            if (rc_nsp0==0) rc_nsp0=8;
+#endif
         }
     }
 #if GK_HAS_ADSP
@@ -236,6 +272,9 @@ EFI_STATUS EFIAPI AdspEntry(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
 #endif
 #if GK_HAS_SLPI
     handoff[GK_SLPI_DIGIT_IDX]=(CHAR16)('0'+rc_slpi);
+#endif
+#if GK_HAS_NSP0
+    handoff[GK_NSP0_DIGIT_IDX]=(CHAR16)('0'+rc_nsp0);
 #endif
     CopyMem_1(&arguments[n],handoff,sizeof(handoff));
     UNIXNU_LOADER_BOOT_REQUEST request={.Volume=loaded->DeviceHandle,.KernelPath=kernel,.BootArgs=arguments};

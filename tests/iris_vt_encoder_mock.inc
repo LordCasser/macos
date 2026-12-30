@@ -50,6 +50,12 @@ static void fwAvc(qcom_iris_session *s,FwSession &fw,const uint32_t *p,uint32_t 
     case HFI_CMD_SESSION_SET_PROPERTY:
         if(p[4]==HFI_PROPERTY_CONFIG_VENC_REQUEST_SYNC_FRAME){++fw.syncFrameRequests;fw.nextFrameKey=true;}
         if(p[4]==HFI_PROPERTY_PARAM_VENC_VIDEO_SIGNAL_INFO){++fw.signalColorInfoCount;fw.sawSignalColorInfo=p[7];}
+        if(p[4]==HFI_PROPERTY_PARAM_VENC_SESSION_QP_RANGE_V2) {
+            CHECK(s->codec==QcomIrisCodecHevc && p[0]==84);
+            CHECK(p[5]==0x121212 && p[6]==255 && p[7]==7);
+            CHECK(p[11]==0x202020 && p[12]==255 && p[13]==7);
+            for (auto j:{8,9,10,14,15,16,17,18,19,20}) CHECK(!p[j]);
+        }
         if(p[4]==HFI_PROPERTY_CONFIG_VENC_INTRA_PERIOD){fw.sawGop=p[5]+1;CHECK(!p[6]);}
         if(p[4]==HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE)fw.sawBitrate=p[5];
         break;

@@ -5,7 +5,8 @@ namespace {
 gk_avc_controls controls(const Session *s) {
     return {s->frame_rate,uint32_t(s->caps[QcomIrisCapBitrate].value),
         uint32_t(s->caps[QcomIrisCapGopSize].value),uint32_t(s->caps[s->codec==QcomIrisCodecHevc ? QcomIrisCapProfileHevc :
-            QcomIrisCapProfileH264].value),bool(s->full_range),s->color_range_set,s->g1.arpAddress};
+            QcomIrisCapProfileH264].value),bool(s->full_range),s->color_range_set,s->g1.arpAddress,
+        uint32_t(s->caps[QcomIrisCapMaxFrameQpHevc].value)};
 }
 int encCap(Session *s,qcom_iris_cap id,int64_t value) {
     auto &g=s->g1;
@@ -13,6 +14,10 @@ int encCap(Session *s,qcom_iris_cap id,int64_t value) {
     switch (id) {
     case QcomIrisCapBitrate: if (value<10000 || value>160000000) return -EINVAL;break;
     case QcomIrisCapGopSize: if (value<1 || value>65535) return -EINVAL;break;
+    case QcomIrisCapMaxFrameQpHevc:
+        if (s->codec!=QcomIrisCodecHevc || g.streaming || g.loaded || value!=32) return -EINVAL;
+        s->caps[id].value=value;
+        return 0;
     case QcomIrisCapProfileHevc:
         if (s->codec!=QcomIrisCodecHevc || g.streaming || value!=0) return -EINVAL;
         s->caps[id].value=value;

@@ -27,6 +27,7 @@ struct Events {
     void (*delayUs)(unsigned) = nullptr;
     bool pollFence = false;
     uint32_t fencePolls = 0, fenceTimeouts = 0;
+    uint32_t emptyIrqs = 0, emptyStreak = 0, fatalStatus = 0;
 };
 bool faulted(const Events &);
 void stopEvents(Events &);

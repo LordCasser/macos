@@ -24,6 +24,9 @@ assert "gaokun_ec_is_lid_closed()" in pen_src
 assert "kGaokunPriHidPoll" in pen_src
 assert "kTlmmFallingRawLatch" in pen_src and "savedIrqCfg" in pen_src
 assert "GaokunPenIrqLatch" in pen_src and "GaokunPenCsumBad" in pen_src and "GaokunPenBusFiller" in pen_src
+assert "EGO_PEN_HAS_STYLUS_NOISE_GATE" in pen_src and "setStylusNoiseHigh" in pen_src
+assert "isStylusNoiseGated" in pen_src and "GaokunPenNoiseDrops" in pen_src
+assert "requestExitIdle" in touch_src and "requestFreqPoint" in touch_src and "requestClearStatus" in touch_src
 
 # Host C++ verification of protocol, 16-bit zero-sum checksum, 0xEC dead-bus
 # filler rejection, GPIO39 latch pacing, 4-slot pressure decode, and HPP3 solver

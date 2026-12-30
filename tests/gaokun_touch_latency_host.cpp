@@ -269,6 +269,35 @@ void testScanMailboxEnterIdleAndQuietChecks() {
     assert(mb.clear(doWrite));
     assert(!mb.failed && mb.slot == 0U);
 
+    // 1b. Verify 0x0b ForceExitIdle, 0x0c ForceToFreqPoint(0|1), 0x06 ClearStatus(0x04),
+    // and Ineligible rejection without latching failed!
+    auto checkPacket = [&](uint8_t expectCmd, uint8_t expectParam,
+                           gaokun::geni_frame::ScanMailbox::Result r) {
+        assert(r == gaokun::geni_frame::ScanMailbox::Sent);
+        assert(writeData.size() >= 2U);
+        // Last two writes are full 16-byte packet (zeroed magic) then 4-byte trigger.
+        const auto &pktW = writeData[writeData.size() - 2U];
+        const auto &trigW = writeData[writeData.size() - 1U];
+        assert(pktW.size() == 16U && trigW.size() == 4U);
+        assert(pktW[2] == expectCmd && pktW[4] == expectParam);
+        assert(trigW[0] == 0xa8U && trigW[1] == 0x8aU && trigW[2] == expectCmd);
+        uint8_t full[16]{};
+        memcpy(full, pktW.data(), 16U);
+        full[0] = 0xa8U; full[1] = 0x8aU;
+        uint32_t s = 0U;
+        for (unsigned i = 0; i < 16U; i += 2U)
+            s += uint32_t(full[i]) | (uint32_t(full[i + 1U]) << 8);
+        assert((s & 0xffffU) == 0U);
+    };
+    checkPacket(0x0bU, 0x00U, mb.forceExitIdle(doWrite, doRead));
+    checkPacket(0x0cU, 0x00U, mb.forceFreqPoint(0U, doWrite, doRead));
+    checkPacket(0x0cU, 0x01U, mb.forceFreqPoint(1U, doWrite, doRead));
+    checkPacket(0x06U, 0x04U, mb.clearStatus(gaokun::geni_frame::kClearStatusFreqShift, doWrite, doRead));
+    const unsigned slotBefore = mb.slot;
+    assert(mb.forceFreqPoint(2U, doWrite, doRead) == gaokun::geni_frame::ScanMailbox::Ineligible);
+    assert(mb.clearStatus(0U, doWrite, doRead) == gaokun::geni_frame::ScanMailbox::Ineligible);
+    assert(!mb.failed && mb.slot == slotBefore);
+
     // 2. gk_hx_frame_quiet() rejects fw_finger, zone_count, active tracks, touch_active, and start debounce.
     struct hx_algo algo{};
     gk_hx_begin(&algo);
@@ -410,6 +439,220 @@ void testHxIdleControllerAndExtendedWait() {
     assert(!woke && slept == 10U && calls == 3U); // 4 + 4 + 2 ms
 }
 
+void testPostResetDrainAndFreqHopController() {
+    // 1. drainPostResetFrames(): live IC drains 3 frames promptly with bounded wait.
+    {
+        unsigned reads = 0U, slept = 0U, pendingChecks = 0U;
+        const unsigned drained = gaokun::drainPostResetFrames(
+            3U, 20U,
+            [&]() { ++pendingChecks; return (slept % 8U) == 0U && pendingChecks > 1U; },
+            [&]() { ++reads; return true; },
+            [&](unsigned ms) { slept += ms; });
+        assert(drained == 3U && reads == 3U && slept <= 16U);
+    }
+
+    // 2. drainPostResetFrames(): dead/silent IC exits promptly after 1 read + 20 ms timeout (never hangs!).
+    {
+        unsigned reads = 0U, slept = 0U;
+        const unsigned drained = gaokun::drainPostResetFrames(
+            3U, 20U,
+            []() { return false; },
+            [&]() { ++reads; return true; },
+            [&](unsigned ms) { slept += ms; });
+        assert(drained == 1U && reads == 1U && slept == 20U);
+    }
+
+    // 3. drainPostResetFrames(): immediate abort on SPI transport error.
+    {
+        unsigned reads = 0U, slept = 0U;
+        const unsigned drained = gaokun::drainPostResetFrames(
+            3U, 20U,
+            []() { return true; },
+            [&]() { ++reads; return reads < 2U; },
+            [&](unsigned ms) { slept += ms; });
+        assert(drained == 1U && reads == 2U && slept == 0U);
+    }
+
+    // 4. HxFreqHopController: disabled (gk-touch-fhop=0) still tracks read-only telemetry!
+    {
+        gaokun::HxFreqHopController fh{};
+        for (unsigned i = 0U; i < 100U; ++i) {
+            const auto act = fh.observeFrame(i * 10ULL, /*enabled=*/false, false, true,
+                                             /*freqSlot=*/0U, false, 1800U, 200U);
+            assert(act == gaokun::HxFreqHopController::None);
+        }
+        assert(fh.scanFreq == 75U);
+        assert(fh.chargerNoiseFrames == 100U);
+        assert(fh.noisePeak == 1800U);
+        assert(fh.fhopCmds == 0U && fh.fhopAcks == 0U);
+    }
+
+    // 5. HxFreqHopController: 1499 is NOT noisy; 60 consecutive quiet noisy frames -> HopToSlot1 -> ClearShiftDone.
+    {
+        gaokun::HxFreqHopController fh{};
+        // Boundary: 1499 must not count as charger noise!
+        assert(fh.observeFrame(0ULL, true, false, true, 0U, false, 1499U, 1499U) ==
+               gaokun::HxFreqHopController::None);
+        assert(fh.chargerNoiseFrames == 0U && fh.noisePeak == 1499U);
+
+        // 59 noisy frames -> still None; non-quiet contact resets streak cleanly!
+        for (unsigned i = 1U; i <= 59U; ++i) {
+            assert(fh.observeFrame(i * 10ULL, true, false, true, 0U, false, 1500U, 0U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        assert(fh.noisyStreak == 59U);
+        // Active finger touch resets streak so finger capacitance never triggers hop on lift!
+        assert(fh.observeFrame(600ULL, true, false, /*quiet=*/false, 0U, false, 1600U, 0U) ==
+               gaokun::HxFreqHopController::None);
+        assert(fh.noisyStreak == 0U);
+        // IC IDLE also resets streak and never hops while IDLE!
+        assert(fh.observeFrame(610ULL, true, /*icIdle=*/true, true, 0U, false, 1600U, 0U) ==
+               gaokun::HxFreqHopController::None);
+        assert(fh.noisyStreak == 0U);
+
+        // 60 consecutive quiet noisy frames on slot 0 -> HopToSlot1!
+        uint64_t t = 1000ULL;
+        for (unsigned i = 0U; i < 59U; ++i, t += 10ULL) {
+            assert(fh.observeFrame(t, true, false, true, 0U, false, 0U, 1500U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        assert(fh.observeFrame(t, true, false, true, 0U, false, 0U, 1750U) ==
+               gaokun::HxFreqHopController::HopToSlot1);
+        fh.onHopResult(gaokun::HxFreqHopController::SendOk, t);
+        assert(fh.inFlight && fh.targetSlot == 1U && fh.fhopCmds == 1U && fh.noisePeak == 1750U);
+
+        // Still on slot 0 -> wait; switch to slot 1 with freqShiftDone=true -> ClearShiftDone!
+        assert(fh.observeFrame(t + 10ULL, true, false, true, 0U, false, 200U, 200U) ==
+               gaokun::HxFreqHopController::None);
+        assert(fh.observeFrame(t + 20ULL, true, false, true, 1U, true, 200U, 200U) ==
+               gaokun::HxFreqHopController::ClearShiftDone);
+        fh.onClearResult(gaokun::HxFreqHopController::SendOk, t + 20ULL);
+        assert(!fh.inFlight && fh.fhopAcks == 1U && fh.scanFreq == 113U);
+
+        // Cooldown (10 s) suppresses immediate hop even under 60 noisy frames on slot 1!
+        uint64_t t2 = t + 5000ULL;
+        for (unsigned i = 0U; i < 65U; ++i, t2 += 10ULL) {
+            assert(fh.observeFrame(t2, true, false, true, 1U, false, 2000U, 0U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        assert(fh.fhopCmds == 1U);
+
+        // At t + 10000 ms (cooldown elapsed), slot 1 is ALSO noisy -> hops back to slot 0
+        // and escalates cooldown to 30 s dual-noisy anti-oscillation backoff!
+        t2 = t + gaokun::HxFreqHopController::kHopCooldownMs;
+        assert(fh.observeFrame(t2, true, false, true, 1U, false, 2000U, 0U) ==
+               gaokun::HxFreqHopController::HopToSlot0);
+        fh.onHopResult(gaokun::HxFreqHopController::SendOk, t2);
+        assert(fh.fhopCmds == 2U && fh.cooldownUntilMs == t2 + gaokun::HxFreqHopController::kDualNoisyCooldownMs);
+
+        // Settled fallback without sticky freqShiftDone (3 consecutive frames on target slot).
+        for (unsigned i = 1U; i <= 3U; ++i) {
+            assert(fh.observeFrame(t2 + i * 10ULL, true, false, true, 0U, false, 100U, 100U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        assert(!fh.inFlight && fh.scanFreq == 75U);
+
+        // Verify 30 s dual-noisy backoff holds across 20 s (no ping-pong!) and unlocks at 30 s.
+        uint64_t t3 = t2 + 20000ULL;
+        for (unsigned i = 0U; i < 65U; ++i, t3 += 10ULL) {
+            assert(fh.observeFrame(t3, true, false, true, 0U, false, 2100U, 0U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        t3 = t2 + gaokun::HxFreqHopController::kDualNoisyCooldownMs;
+        assert(fh.observeFrame(t3, true, false, true, 0U, false, 2100U, 0U) ==
+               gaokun::HxFreqHopController::HopToSlot1);
+
+        // Timeout (2000 ms) clears inFlight if IC never switches slot.
+        fh.onHopResult(gaokun::HxFreqHopController::SendOk, t3);
+        assert(fh.inFlight);
+        assert(fh.observeFrame(t3 + gaokun::HxFreqHopController::kShiftTimeoutMs, true, false, true,
+                               0U, false, 100U, 100U) == gaokun::HxFreqHopController::None);
+        assert(!fh.inFlight);
+
+        // SendLocked / onTransportLocked suppresses commands across reset(false) until reset(true).
+        fh.onTransportLocked();
+        assert(fh.transportLocked);
+        fh.reset(false);
+        assert(fh.transportLocked);
+        uint64_t t4 = t3 + 100000ULL;
+        for (unsigned i = 0U; i < 70U; ++i, t4 += 10ULL) {
+            assert(fh.observeFrame(t4, true, false, true, 0U, false, 2500U, 0U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        assert(fh.noisePeak == 2500U); // read-only telemetry still live while locked!
+        fh.reset(true);
+        assert(!fh.transportLocked);
+    }
+
+    // 6. PR #136 review repro: persistent ClearShiftDone SendRetry with sticky
+    // freqShiftDone MUST cap retries (<= kMaxClearAttempts), space retries by
+    // kClearRetryMs, exit inFlight cleanly while preserving cooldownUntilMs, and
+    // never block HxIdleController from entering IDLE!
+    {
+        gaokun::HxFreqHopController fh{};
+        gaokun::HxIdleController idle{};
+        uint64_t t = 0ULL;
+        for (unsigned i = 0U; i < 59U; ++i, t += 1ULL) {
+            assert(fh.observeFrame(t, true, false, true, 0U, false, 1800U, 0U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        t = 100ULL;
+        assert(fh.observeFrame(t, true, false, true, 0U, false, 1800U, 0U) ==
+               gaokun::HxFreqHopController::HopToSlot1);
+        fh.onHopResult(gaokun::HxFreqHopController::SendOk, t);
+        assert(fh.inFlight && fh.cooldownUntilMs == 10100ULL);
+
+        bool idleEntered = false;
+        unsigned clearCalls = 0U;
+        for (uint64_t now = 110ULL; now <= 4200ULL; now += 10ULL) {
+            const bool idleReq = idle.observeFrame(now, true, false, !fh.inFlight, false);
+            if (idleReq) {
+                idle.onSendResult(gaokun::HxIdleController::SendOk);
+                idleEntered = true;
+            }
+            const auto act = fh.observeFrame(now, true, idle.cascadeIdle(), true,
+                                             1U, /*freqShiftDone=*/true, 1800U, 0U);
+            if (act == gaokun::HxFreqHopController::ClearShiftDone) {
+                ++clearCalls;
+                fh.onClearResult(gaokun::HxFreqHopController::SendRetry, now);
+            } else {
+                // Must NEVER re-hop before cooldownUntilMs (10100 ms)!
+                assert(act == gaokun::HxFreqHopController::None);
+            }
+        }
+        assert(clearCalls == gaokun::HxFreqHopController::kMaxClearAttempts);
+        assert(fh.fhopErrors == gaokun::HxFreqHopController::kMaxClearAttempts);
+        assert(!fh.inFlight);
+        assert(fh.cooldownUntilMs == 10100ULL);
+        assert(idleEntered && idle.state == gaokun::HxIdleController::Asked);
+    }
+
+    // 7. Independent shiftDeadlineMs precedence: even with sticky freqShiftDone
+    // and clearAttempts < kMaxClearAttempts, nowMs >= shiftDeadlineMs MUST exit
+    // inFlight and return None (NOT ClearShiftDone) while preserving cooldownUntilMs!
+    {
+        gaokun::HxFreqHopController fh{};
+        uint64_t t = 0ULL;
+        for (unsigned i = 0U; i < 59U; ++i, t += 1ULL) {
+            assert(fh.observeFrame(t, true, false, true, 0U, false, 1800U, 0U) ==
+                   gaokun::HxFreqHopController::None);
+        }
+        t = 100ULL;
+        assert(fh.observeFrame(t, true, false, true, 0U, false, 1800U, 0U) ==
+               gaokun::HxFreqHopController::HopToSlot1);
+        fh.onHopResult(gaokun::HxFreqHopController::SendOk, t);
+        assert(fh.observeFrame(110ULL, true, false, true, 1U, true, 200U, 0U) ==
+               gaokun::HxFreqHopController::ClearShiftDone);
+        fh.onClearResult(gaokun::HxFreqHopController::SendRetry, 110ULL);
+        assert(fh.inFlight && fh.clearAttempts == 1U && fh.fhopErrors == 1U);
+        // Jump straight to shiftDeadlineMs (100 + 2000 = 2100 ms) with sticky bit still set!
+        assert(fh.observeFrame(2100ULL, true, false, true, 1U, true, 200U, 0U) ==
+               gaokun::HxFreqHopController::None);
+        assert(!fh.inFlight && fh.clearAttempts == 0U && fh.fhopErrors == 1U);
+        assert(fh.cooldownUntilMs == 10100ULL);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -421,6 +664,7 @@ int main() {
     testOfflineRecoveryBackoff();
     testScanMailboxEnterIdleAndQuietChecks();
     testHxIdleControllerAndExtendedWait();
-    puts("PASS gaokun_touch_latency_host (debouncing wake, aged start, noise guard, 120/60Hz idle pace, offline backoff, HX83121A IDLE)");
+    testPostResetDrainAndFreqHopController();
+    puts("PASS gaokun_touch_latency_host (debouncing wake, aged start, noise guard, 120/60Hz idle pace, offline backoff, HX83121A IDLE, 0x0b/0x0c/0x06 + drain + fhop)");
     return 0;
 }

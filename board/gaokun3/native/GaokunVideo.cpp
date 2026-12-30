@@ -78,7 +78,7 @@ struct VideoWindows {
 // GCC branches. Stage 3 runs one VPU2 power cycle. Stage 4 exercises
 // the UC mapping while the processor is held in reset. 5 and 6 require
 // successful teardown of the previous stage in the same boot.
-int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr
+int testClocks(unsigned stage, bool startup=false, bool *prePowerHold=nullptr
 #if defined(GK3_IRIS_ARP_TRIAL) && GK3_IRIS_VT
                ,gaokun::video::cp::Job *picture=nullptr
 #endif
@@ -144,7 +144,7 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr
         }
 #endif
         if (!canStartVideo(valid,temp,service,videoTemp,pressure)) {
-            if (thermalHold) *thermalHold=true;
+            if (prePowerHold) *prePowerHold=true;
             return kVideoThermalHold;
         }
         // Refuse unsupported firmware probes before rail votes, clocks or DMA.
@@ -153,6 +153,7 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr
         if ((startup || stage>=7) && child!=1) return -224;
         if (const int rc = preflightBoot(stage,dma.boot,child==1)) return rc;
         auto supply = gaokun_video_supply();
+        if (supply==kVideoBudgetHold && prePowerHold) *prePowerHold=true;
         if (supply) return supply;
         if (!win.gcc.open(kGccVideoPagePa,kGccVideoPageSize)) return -103;
         if (!trial.prepare(io) || win.failed) return -104;
@@ -187,7 +188,7 @@ int testClocks(unsigned stage, bool startup=false, bool *thermalHold=nullptr
         }});
     }();
     if (!dma.boot.canRelease() || !trial.finish(io) || win.failed || dma.pinned) uncertain = true;
-    if (uncertain && thermalHold) *thermalHold=false;
+    if (uncertain && prePowerHold) *prePowerHold=false;
     if (!result && uncertain) result = -110;
 #if GK3_IRIS_VT
     if (stage==runtime::serviceStage && result==-EIO && !uncertain && trial.restored &&
@@ -287,7 +288,7 @@ namespace {
 void bootWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-iris-init");
     int rc=-EBUSY;
-    bool thermalHold=false;
+    bool prePowerHold=false;
     // Readers briefly hold this guard. Never retry a hardware transaction.
     for (unsigned i=0;i<100;++i) {
         if (__atomic_exchange_n(&gVideoBusy,true,__ATOMIC_ACQUIRE)) {
@@ -295,7 +296,7 @@ void bootWorker(void *, wait_result_t) {
             continue;
         }
         if (!gManualPower && !runtime::published()) {
-            rc=testClocks(6,true,&thermalHold);
+            rc=testClocks(6,true,&prePowerHold);
             unsigned vp9=0;
             if (!rc) rc=runtime::publishAtBoot(PE_parse_boot_argn("gk-vp9",&vp9,sizeof(vp9)) && vp9==1);
         }
@@ -305,7 +306,7 @@ void bootWorker(void *, wait_result_t) {
     __atomic_store_n(&gBootStatus,rc ? rc : 2,__ATOMIC_RELEASE);
     // Re-arm only a pre-power refusal. No firmware or DMA work has started.
     // The existing desktop tick performs the next check after the cooldown.
-    if (thermalHold && rc==kVideoThermalHold) {
+    if (prePowerHold && rc==kVideoThermalHold) {
         uint64_t until=0;
         clock_interval_to_deadline(5000,kMillisecondScale,&until);
         __atomic_store_n(&gBootRetryAt,until,__ATOMIC_RELEASE);
@@ -336,8 +337,8 @@ extern "C" void gaokun_vt_boot_start(void) {
     else __atomic_store_n(&gBootStatus,-EAGAIN,__ATOMIC_RELEASE);
 }
 
-int gaokun::video::runtime::cycle(bool &thermalHold) {
-    thermalHold=false;
+int gaokun::video::runtime::cycle(bool &prePowerHold) {
+    prePowerHold=false;
     // An app may open while class publication is still returning. An
     // unrelated read-only snapshot also holds this lock for a short time.
     unsigned tries=0;
@@ -345,7 +346,7 @@ int gaokun::video::runtime::cycle(bool &thermalHold) {
         if (++tries>=1000) return -1;
         IOSleep(1);
     }
-    int rc=testClocks(serviceStage,false,&thermalHold);
+    int rc=testClocks(serviceStage,false,&prePowerHold);
     __atomic_store_n(&gVideoBusy,false,__ATOMIC_RELEASE);
     return rc;
 }

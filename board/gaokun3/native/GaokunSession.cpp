@@ -44,10 +44,17 @@ extern "C" void gaokun_display_rate_changed(void);
 extern "C" bool gaokun_scan_gate(bool,bool);
 extern "C" unsigned gaokun_runtime_hz(void);
 extern "C" unsigned gaokun_runtime_hz(void) {return gRuntimeRate.hz();}
+#if GK3_SPI
+extern "C" void gaokun_touch_wake_waiter(void);
+#endif
 extern "C" int gaokun_request_hz(unsigned);
 extern "C" int gaokun_request_hz(unsigned target) {
-    return GaokunTouchStats::get(gTouch.ready) && GaokunTouchStats::get(gTouch.bus)==3 &&
-           gRuntimeRate.request(target);
+    const int ok = GaokunTouchStats::get(gTouch.ready) && GaokunTouchStats::get(gTouch.bus)==3 &&
+                   gRuntimeRate.request(target);
+#if GK3_SPI
+    if (ok) gaokun_touch_wake_waiter();
+#endif
+    return ok;
 }
 static GaokunDpuRefresh::TimingReceipt gPanelTiming{};
 // Session writer. Rows 0..4 are immutable after the first desktop.
@@ -85,6 +92,7 @@ void gaokun_pm_policy_start(void);
 void gaokun_dpu_pcc_start(void);
 void gaokun_thermal_start(void);
 void gaokun_thermal_tick(void);
+void gaokun_display_report_start(void);
 void gaokun_hid_sensors_start(void);
 void gaokun_buttons_probe(void);
 bool gaokun_input_init(void);
@@ -114,6 +122,7 @@ void gaokun_wifi_w1_probe(void);
 void gaokun_video_probe(void);
 void gaokun_speaker_start(void);
 void gaokun_slpi_start(void);
+void gaokun_slpi_als_poll_start(void);
 #if GK3_IRIS_VT
 bool gaokun_desktop_live(void);
 void gaokun_vt_boot_start(void);
@@ -661,6 +670,7 @@ void run(void *,wait_result_t) {
     gaokun_dpu_pcc_start();
     gaokun_smc_start();
     gaokun_thermal_start();
+    gaokun_display_report_start();
 #endif
     for (;;) {
 #if GK3_MAIN
@@ -947,8 +957,14 @@ void run(void *,wait_result_t) {
             // without a usable first frame. Keep firmware timing until the
             // desktop and a bound, working hardware SPI device both exist.
             if(dpu120) {
-                gPanelHandoff.request(desktop && get(gTouch.ready) && get(gTouch.bound) &&
-                                      get(gTouch.bus)==3 && get(gTouch.rawOk)>=2);
+                const bool req = desktop && get(gTouch.ready) && get(gTouch.bound) &&
+                                 get(gTouch.bus)==3 && get(gTouch.rawOk)>=2;
+                const bool changed = gPanelHandoff.request(req);
+#if GK3_SPI
+                if(changed && req) gaokun_touch_wake_waiter();
+#else
+                (void)changed;
+#endif
             }
             const bool switched=dpu120 && gPanelHandoff.done();
             if(desktop && (!dpu120 || switched)) {
@@ -975,6 +991,9 @@ void run(void *,wait_result_t) {
             gaokun_ec_battery_probe();
             gaokun_hid_sensors_start();
             gaokun_video_probe();
+        }
+        if (desktop) {
+            gaokun_slpi_als_poll_start();
         }
 #endif
 #if GK3_MAIN

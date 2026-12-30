@@ -399,6 +399,195 @@ struct HxIdleController {
     bool cascadeIdle() const {
         return icIdle || state >= Asked;
     }
+
+    // Latch transport failure observed by a sibling mailbox command (0x0b/0x0c/0x06)
+    // sharing the same 5-slot ScanMailbox ring.
+    void onTransportLocked() {
+        transportLocked = true;
+        state = Busy;
+        requests = 0U;
+    }
+};
+
+// Post-reset stale-frame drain (matches stock thp_afe_start / EGoTouchRev
+// HimaxChipLifecycle.cpp:501-516). Discards up to maxFrames (3) buffered or
+// transient frames after HX83121A hard/warm reset without feeding hx-algo or HID.
+// Bounded wait ensures a silent or dead IC exits promptly (<= waitMs on silence).
+template <class Pending, class ReadRaw, class Sleep>
+inline unsigned drainPostResetFrames(unsigned maxFrames, unsigned waitMs,
+                                     Pending pending, ReadRaw readRaw,
+                                     Sleep sleep) {
+    unsigned drained = 0U;
+    for (unsigned i = 0U; i < maxFrames; ++i) {
+        if (i > 0U && !waitForReport(waitMs, pending, sleep, true)) break;
+        if (!readRaw()) break;
+        ++drained;
+    }
+    return drained;
+}
+
+// Charger-noise telemetry & hysteresis-gated mutual-cap frequency hop controller
+// for HX83121A (slots 0=75, 1=113 via mailbox 0x0c + sticky ack clear 0x06/0x04).
+// Always records read-only telemetry (scanFreq, chargerNoiseFrames, noisePeak)
+// even when active hopping is disabled (gk-touch-fhop=0) or mailbox is locked.
+// Never hops mid-contact (!quiet) or while IC is in IDLE (icIdle); enforces
+// 10 s single-hop cooldown and 30 s dual-noisy anti-oscillation backoff.
+struct HxFreqHopController {
+    enum Action : uint8_t {
+        None           = 0U,
+        HopToSlot0     = 1U, // mailbox 0x0c, param=0 (75)
+        HopToSlot1     = 2U, // mailbox 0x0c, param=1 (113)
+        ClearShiftDone = 3U, // mailbox 0x06, param=0x04
+    };
+    enum SendStatus : uint8_t { SendOk = 0U, SendRetry = 1U, SendLocked = 2U };
+
+    static constexpr uint16_t kChargerNoiseThreshold = 1499U; // 0x5db (suffix[14]/[16])
+    static constexpr unsigned kNoiseTriggerFrames    = 60U;   // ~500 ms @120 Hz / 1 s @60 Hz
+    static constexpr unsigned kSettledConfirmFrames  = 3U;    // finish cleanly if sticky bit already clear
+    static constexpr unsigned kMaxClearAttempts      = 3U;    // bounded ClearStatus(0x06) retries
+    static constexpr uint64_t kClearRetryMs          = 100ULL;
+    static constexpr uint64_t kHopCooldownMs         = 10000ULL;
+    static constexpr uint64_t kDualNoisyCooldownMs   = 30000ULL;
+    static constexpr uint64_t kDualNoisyWindowMs     = 60000ULL;
+    static constexpr uint64_t kRetryBackoffMs        = 1000ULL;
+    static constexpr uint64_t kShiftTimeoutMs        = 2000ULL;
+
+    bool     inFlight           = false;
+    bool     transportLocked    = false;
+    uint8_t  targetSlot         = 0U;
+    uint8_t  settledFrames      = 0U;
+    uint8_t  clearAttempts      = 0U;
+    uint16_t scanFreq           = 0U;
+    uint16_t noisePeak          = 0U;
+    uint32_t noisyStreak        = 0U;
+    uint32_t chargerNoiseFrames = 0U;
+    uint32_t fhopCmds           = 0U;
+    uint32_t fhopAcks           = 0U;
+    uint32_t fhopErrors         = 0U;
+    uint64_t shiftDeadlineMs    = 0ULL;
+    uint64_t clearRetryAtMs     = 0ULL;
+    uint64_t cooldownUntilMs    = 0ULL;
+    uint64_t pendingCooldownMs  = kHopCooldownMs;
+    uint64_t slotLastNoisyMs[2] = {0ULL, 0ULL};
+    bool     slotSeenNoisy[2]   = {false, false};
+
+    void clearInFlight() {
+        inFlight = false;
+        settledFrames = 0U;
+        clearAttempts = 0U;
+        clearRetryAtMs = 0ULL;
+        noisyStreak = 0U;
+        shiftDeadlineMs = 0ULL;
+    }
+
+    void reset(bool clearTransportLock = false) {
+        clearInFlight();
+        if (clearTransportLock) {
+            transportLocked = false;
+            cooldownUntilMs = 0ULL;
+            slotSeenNoisy[0] = slotSeenNoisy[1] = false;
+            slotLastNoisyMs[0] = slotLastNoisyMs[1] = 0ULL;
+        }
+    }
+
+    void onTransportLocked() {
+        transportLocked = true;
+        clearInFlight();
+    }
+
+    Action observeFrame(uint64_t nowMs, bool enabled, bool icIdle, bool quiet,
+                        uint16_t freqSlotRaw, bool freqShiftDone,
+                        uint16_t noiseF0, uint16_t noiseF1) {
+        const uint8_t curSlot = (freqSlotRaw != 0U) ? 1U : 0U;
+        scanFreq = (curSlot == 0U) ? 75U : 113U;
+        const uint16_t peak = noiseF0 > noiseF1 ? noiseF0 : noiseF1;
+        if (peak > noisePeak) noisePeak = peak;
+        const bool noisy = (peak > kChargerNoiseThreshold);
+        if (noisy) ++chargerNoiseFrames;
+
+        if (!enabled || transportLocked) {
+            clearInFlight();
+            return None;
+        }
+
+        if (inFlight) {
+            if (icIdle || nowMs >= shiftDeadlineMs) {
+                clearInFlight();
+                return None;
+            }
+            if (curSlot == targetSlot) {
+                if (freqShiftDone) {
+                    if (quiet) {
+                        if (clearAttempts >= kMaxClearAttempts) {
+                            clearInFlight();
+                            return None;
+                        }
+                        if (nowMs < clearRetryAtMs) return None;
+                        return ClearShiftDone;
+                    }
+                } else if (++settledFrames >= kSettledConfirmFrames) {
+                    clearInFlight();
+                    return None;
+                }
+            } else {
+                settledFrames = 0U;
+            }
+            return None;
+        }
+
+        if (icIdle || !quiet || !noisy) {
+            noisyStreak = 0U;
+            return None;
+        }
+        if (noisyStreak < kNoiseTriggerFrames) ++noisyStreak;
+        if (noisyStreak < kNoiseTriggerFrames) return None;
+        if (nowMs < cooldownUntilMs) return None;
+
+        const uint8_t altSlot = static_cast<uint8_t>(curSlot ^ 1U);
+        const bool bothNoisy = slotSeenNoisy[altSlot] &&
+            nowMs >= slotLastNoisyMs[altSlot] &&
+            (nowMs - slotLastNoisyMs[altSlot] <= kDualNoisyWindowMs);
+        slotSeenNoisy[curSlot] = true;
+        slotLastNoisyMs[curSlot] = nowMs;
+        targetSlot = altSlot;
+        pendingCooldownMs = bothNoisy ? kDualNoisyCooldownMs : kHopCooldownMs;
+        return altSlot == 0U ? HopToSlot0 : HopToSlot1;
+    }
+
+    void onHopResult(SendStatus status, uint64_t nowMs) {
+        if (status == SendOk) {
+            ++fhopCmds;
+            inFlight = true;
+            settledFrames = 0U;
+            clearAttempts = 0U;
+            clearRetryAtMs = 0ULL;
+            noisyStreak = 0U;
+            shiftDeadlineMs = nowMs + kShiftTimeoutMs;
+            cooldownUntilMs = nowMs + pendingCooldownMs;
+        } else if (status == SendLocked) {
+            ++fhopErrors;
+            onTransportLocked();
+        } else {
+            ++fhopErrors;
+            noisyStreak = 0U;
+            cooldownUntilMs = nowMs + kRetryBackoffMs;
+        }
+    }
+
+    void onClearResult(SendStatus status, uint64_t nowMs) {
+        if (status == SendOk) {
+            ++fhopAcks;
+            clearInFlight();
+        } else if (status == SendLocked) {
+            ++fhopErrors;
+            onTransportLocked();
+        } else {
+            ++fhopErrors;
+            if (clearAttempts < 255U) ++clearAttempts;
+            clearRetryAtMs = nowMs + kClearRetryMs;
+            if (clearAttempts >= kMaxClearAttempts) clearInFlight();
+        }
+    }
 };
 
 // Bounded exponential backoff for automatic SPI re-probe after transient

@@ -481,10 +481,17 @@ bool geniTrunks() { return true; }
 bool geniPending() { return gH.frameIdx < gH.frames.size(); }
 void geniAckPending() {}
 bool geniIrqLatched() { return false; }
+bool geniIrqArmed() { return false; }
+bool waitForGeniIrq(unsigned, bool (*)(void *), void *, bool &ext) { ext = false; return false; }
+void wakeSpiWaiter() {}
 bool geniStartingContact() { return false; }
 bool geniFrameIdle() { return false; }
 bool geniFrameQuiet() { return false; }
+GeniFrameMeta geniFrameMeta() { return {}; }
 int requestEnterIdle() { return 0; }
+int requestExitIdle() { return 0; }
+int requestFreqPoint(uint8_t) { return 0; }
+int requestClearStatus(uint8_t) { return 0; }
 bool requestScan120() { return false; }
 bool reprobeScan120() { return false; }
 bool armRawScan120() { return false; }

@@ -10,6 +10,11 @@
 #include <sys/errno.h>
 #ifdef KERNEL
 #include <pexpert/pexpert.h>
+#ifdef GK3_IRIS_AVC
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
+#endif
 #endif
 #include "QcomIrisDevice.h"
 #include "GaokunIrisLive.h"
@@ -174,13 +179,15 @@ void abortCore(uint32_t code) {
 }
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"gaokun-iris");
-    bool thermalHold=false;
-    const int rc=runtime::cycle(thermalHold);
+    bool prePowerHold=false;
+    const int rc=runtime::cycle(prePowerHold);
     IOLockLock(owner.lock);
     owner.result=rc;
-    // A hot or incomplete TSENS sample must refuse this open. Only a
-    // pre-power refusal with no resources can leave the service available.
-    if (thermalHold && rc==kVideoThermalHold && owner.starting && !owner.fault &&
+    // Before votes, a missing GPU budget or unsafe TSENS reading may
+    // deny this open. No retry of a failed power transaction. Every
+    // later open must still pass the full GPU and temperature gates.
+    if (prePowerHold && (rc==kVideoThermalHold || rc==kVideoBudgetHold) &&
+        owner.starting && !owner.fault &&
         !owner.running && !owner.winding && !owner.transport && !owner.api.usage &&
         !sessions() && !owner.leases && !owner.maps && !owner.bytes) {
         owner.retryAt=deadline(1000);
@@ -331,6 +338,20 @@ static int attach(unsigned codecs) {
     offered=codecs;
     __atomic_store_n(&installed,true,__ATOMIC_RELEASE);
     __atomic_store_n(&online,true,__ATOMIC_RELEASE);
+#if defined(GK3_IRIS_AVC) && defined(KERNEL)
+    // Match the AVE paravirtual encoder interface only on the tested
+    // board. Never replace another driver or firmware compatibility list.
+    if (auto *node=IORegistryEntry::fromPath("/arm-io",gIODTPlane)) {
+        static constexpr char compat[]="arm-io,vmapple";
+        if (!node->getProperty("compatible")) {
+            if (auto *data=OSData::withBytes(compat,sizeof(compat))) {
+                if (node->setProperty("compatible",data)) gk_avc_add(GkRtCompat,1);
+                data->release();
+            }
+        }
+        node->release();
+    }
+#endif
     if (vt_paravirt_attach()) {
         __atomic_store_n(&online,false,__ATOMIC_RELEASE);
         return -EIO;
@@ -587,11 +608,12 @@ extern "C" int gaokun_avc_info_read(char *out,size_t cap) {
     if (!out || !cap) return 0;
     auto v=[](unsigned x){return __atomic_load_n(gk_avc_stats+x,__ATOMIC_RELAXED);};
     int n=snprintf(out,cap,"GK3AVC up=%u sessions=%u/%u submitted=%u in=%u headers=%u pic=%u "
-        "bytes=%u drains=%u errors=%u arp=%u dbg=%u lookup=%x make=%x port=%x planes=%u fmt=%x flushrestarts=%u keys=%u/%u/%u avc=%u hevc=%u deferred=%u",
+        "bytes=%u drains=%u errors=%u arp=%u dbg=%u lookup=%x make=%x port=%x planes=%u fmt=%x flushrestarts=%u keys=%u/%u/%u avc=%u hevc=%u deferred=%u compat=%u dpb=%u/%u/%u/%u reject=%u mark=%u refresh=%u quality=%u",
         unsigned(QcomIrisDeviceReady()),v(GkAvcOpened),v(GkAvcClosed),v(GkAvcSubmitted),
         v(GkAvcConsumed),v(GkAvcHeader),v(GkAvcCoded),v(GkAvcBytes),v(GkAvcDrains),
         v(GkAvcErrors),v(GkAvcSlots),v(GkAvcDebug),v(GkAvcLookup),v(GkAvcCreate),v(GkAvcPort),v(GkAvcPlanes),v(GkAvcFmt),__atomic_load_n(&owner.flushRestarts,__ATOMIC_RELAXED),
-        v(GkAvcOptions),v(GkAvcForced),v(GkAvcSync),v(GkEncH264),v(GkEncHevc),v(GkEncThrottled));
+        v(GkAvcOptions),v(GkAvcForced),v(GkAvcSync),v(GkEncH264),v(GkEncHevc),v(GkEncThrottled),
+        v(GkRtCompat),v(GkRtRequirements),v(GkRtAttach),v(GkRtSet),v(GkRtOutput),v(GkRtProfileRefused),v(GkRtMarked),v(GkRtResync),v(GkRtQuality));
     return n>0 && size_t(n)<cap ? n+1 : 0;
 }
 #endif

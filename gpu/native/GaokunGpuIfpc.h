@@ -56,9 +56,14 @@ constexpr uint32_t kGmuInterFrameHyst = 0x000a1680u;  // 300 us main + 0.5 us sh
 // Primary IRQ AHB fence poll budget (gaokun3-linux a6xx_gpu.c irq_poll_fence: 100 x 1 us).
 constexpr uint32_t kIrqFencePollLimit = 100u;
 
-// Burst-Lease idle holdoff windows.
-constexpr uint64_t kIdleHoldoffNs = 200000000ULL;    // 200 ms quiet before OOB_GPU_CLEAR
+// Burst-Lease idle holdoff windows (default 80 ms covers ~5x 60 Hz frames
+// without OOB thrashing; runtime tunable via kern.gaokun_ifpc_hold_ms in 40..100 ms).
+constexpr uint32_t kMinIdleHoldoffMs = 40u;
+constexpr uint32_t kMaxIdleHoldoffMs = 100u;
+constexpr uint32_t kDefaultIdleHoldoffMs = 80u;
+constexpr uint64_t kIdleHoldoffNs = uint64_t(kDefaultIdleHoldoffMs) * 1000000ULL;
 constexpr uint64_t kPanelOffHoldoffNs = 10000000ULL; // 10 ms debounce after last MMIO on panel-off
+constexpr uint32_t kMinIdleSleepCapMs = 14u;         // > 10 ms CX ReadingWindow minDt
 
 // IFPC-only restore list (52 dwords): KGSL a6xx_ifpc_pwrup_reglist (36) +
 // a650_ifpc_pwrup_reglist (16).
@@ -190,6 +195,7 @@ inline bool irqPollFence(
 struct BurstLeaseStats {
     uint32_t active;
     uint32_t oobHeld;
+    uint32_t idleHoldoffMs;
     uint32_t sets;
     uint32_t clears;
     uint32_t gxWasOff;
@@ -218,7 +224,8 @@ struct OobSetOutcome {
 //   - acquire() fails closed (returns false, leaves oobHeld=false & activeUsers
 //     unchanged, bumps errs) on OOB_GPU_SET timeout/CM3_FATAL/I/O error.
 //   - tryIdleRelease() clears OOB_GPU_SET ONLY when activeUsers == 0, ringIdle,
-//     and quiet window elapsed (200 ms normal, 10 ms debounce on panelOff).
+//     and quiet window elapsed (default 80 ms normal, 40..100 ms runtime tunable,
+//     10 ms debounce on panelOff).
 //   - tryIdleRelease() fails safe (keeps oobHeld=true, bumps errs) if OOB_GPU_CLEAR fails.
 struct BurstLease {
     uint64_t idleHoldoffNs = kIdleHoldoffNs;
@@ -227,6 +234,7 @@ struct BurstLease {
     uint32_t activeUsers = 0;
     bool active = false;
     bool oobHeld = true;
+    bool lastTickBusy = false;
 
     uint32_t sets = 0;
     uint32_t clears = 0;
@@ -240,8 +248,19 @@ struct BurstLease {
     void arm(uint64_t nowNs) {
         active = true;
         oobHeld = true;
+        lastTickBusy = false;
         activeUsers = 0;
         lastActivityNs = nowNs;
+    }
+
+    uint32_t idleHoldoffMs() const {
+        return uint32_t(idleHoldoffNs / 1000000ULL);
+    }
+
+    bool setIdleHoldoffMs(uint32_t ms) {
+        if (ms < kMinIdleHoldoffMs || ms > kMaxIdleHoldoffMs) return false;
+        idleHoldoffNs = uint64_t(ms) * 1000000ULL;
+        return true;
     }
 
     void noteError() {
@@ -262,6 +281,7 @@ struct BurstLease {
             return false;
         }
         oobHeld = true;
+        lastTickBusy = false;
         ++sets;
         if (res.gxWasOff) ++gxWasOff;
         setWaitUsTotal += res.waitUs;
@@ -276,6 +296,7 @@ struct BurstLease {
     void releaseRef(uint64_t nowNs) {
         if (!active) return;
         if (activeUsers > 0u) --activeUsers;
+        lastTickBusy = false;
         if (nowNs > lastActivityNs) lastActivityNs = nowNs;
     }
 
@@ -283,9 +304,11 @@ struct BurstLease {
     bool tryIdleRelease(uint64_t nowNs, bool panelOff, bool ringIdle, OobClearFn &&doOobClear) {
         if (!active || !oobHeld) return false;
         if (activeUsers != 0u || !ringIdle) {
+            lastTickBusy = true;
             ++clearSkipsBusy;
             return false;
         }
+        lastTickBusy = false;
         const uint64_t quietNs = (nowNs >= lastActivityNs) ? (nowNs - lastActivityNs) : 0ULL;
         const uint64_t threshold = panelOff ? panelOffHoldoffNs : idleHoldoffNs;
         if (quietNs < threshold) return false;
@@ -294,14 +317,33 @@ struct BurstLease {
             return false; // fail-safe: retain oobHeld = true
         }
         oobHeld = false;
+        lastTickBusy = false;
         ++clears;
         return true;
+    }
+
+    // Bounding hint (ms) for DCVS idle sleep while OOB_GPU_SET is still held.
+    // Returns 0 when IFPC is inactive or OOB is already released so DCVS sleeps
+    // its full quiet interval (200 ms). Never tightens active 36 ms polling
+    // while the ring or MMIO users are actively busy.
+    uint32_t sleepCapMs(uint64_t nowNs, bool panelOff) const {
+        if (!active || !oobHeld) return 0u;
+        const uint64_t threshold = panelOff ? panelOffHoldoffNs : idleHoldoffNs;
+        if (activeUsers != 0u || lastTickBusy)
+            return panelOff ? kMinIdleSleepCapMs : 36u;
+        const uint64_t quietNs = (nowNs >= lastActivityNs) ? (nowNs - lastActivityNs) : 0ULL;
+        if (quietNs >= threshold) return kMinIdleSleepCapMs;
+        const uint64_t remNs = threshold - quietNs;
+        const uint32_t remMs = uint32_t((remNs + 999999ULL) / 1000000ULL);
+        const uint32_t target = remMs + 2u;
+        return target < kMinIdleSleepCapMs ? kMinIdleSleepCapMs : target;
     }
 
     BurstLeaseStats snapshot() const {
         BurstLeaseStats out{};
         out.active = active ? 1u : 0u;
         out.oobHeld = oobHeld ? 1u : 0u;
+        out.idleHoldoffMs = idleHoldoffMs();
         out.sets = sets;
         out.clears = clears;
         out.gxWasOff = gxWasOff;
