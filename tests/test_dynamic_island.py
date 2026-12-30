@@ -641,6 +641,8 @@ class TestDynamicIslandKernelOverlay(unittest.TestCase):
 #define MNT_NOSUID 0x00000008
 #define MNT_DONTBROWSE 0x00100000
 #define MNT_UNION 0x00000020
+#define MNT_FORCE 0x00080000
+#define MNT_NOFOLLOW 0x08000000
 #define CTLTYPE_STRING 3
 #define CTLFLAG_RD 0x80000000
 #define CTLFLAG_LOCKED 0x00400000
@@ -751,10 +753,63 @@ static int g_live_refs = 0;
 static int g_bind_calls = 0;
 static int g_bind_flags = 0;
 static int g_bind_rc = 0;
+static bool g_bind_mounted = false;
 static bool g_bind_updates_verify = true;
+static bool g_bind_verify_present = true;
 static uint64_t g_bind_verify_fileid = 0x51a7f00du;
 static int g_getattr_err = 0;
+static int g_unmount_calls = 0;
+static int g_unmount_flags_history[4] = {0, 0, 0, 0};
+static int g_unmount_busy_once = 0;
+static int g_unmount_rc = 0;
+static char g_scratch_path[256];
 static proc_t g_current_proc = NULL;
+
+struct unmount_args {
+    user_addr_t path;
+    int flags;
+};
+
+static int copyout(const void *kaddr, user_addr_t uaddr, size_t len) {
+    assert(uaddr == 0x440u);
+    assert(len > 0 && len <= sizeof(g_scratch_path));
+    memcpy(g_scratch_path, kaddr, len);
+    return 0;
+}
+
+static int unmount(proc_t p, struct unmount_args *uap, int32_t *retval) {
+    (void)p; (void)retval;
+    assert(uap->path == 0x440u);
+    assert(strcmp(g_scratch_path, "/System/Library/CoreServices/MenuBarAgent.app") == 0);
+    assert(g_live_refs == 0); /* No vnode refs held across unmount */
+    if (g_unmount_calls < 4) {
+        g_unmount_flags_history[g_unmount_calls] = uap->flags;
+    }
+    g_unmount_calls++;
+    if (g_unmount_busy_once && g_unmount_calls == 1) {
+        assert((uap->flags & MNT_FORCE) == 0);
+        return EBUSY;
+    }
+    if (g_unmount_rc != 0) {
+        return g_unmount_rc;
+    }
+    assert(g_bind_mounted);
+    g_bind_mounted = false;
+    /* Expose stock MenuBarAgent.app again on the system mount. */
+    for (size_t i = 0; i < g_fs_n; ++i) {
+        if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app") == 0) {
+            g_fs[i].vn.mnt = &g_sys_mnt;
+            g_fs[i].vn.type = VDIR;
+            g_fs[i].present = true;
+        } else if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent") == 0) {
+            g_fs[i].vn.mnt = &g_sys_mnt;
+            g_fs[i].vn.type = VREG;
+            g_fs[i].vn.fileid = 301u;
+            g_fs[i].present = true;
+        }
+    }
+    return 0;
+}
 
 static vfs_context_t vfs_context_current(void) { return (vfs_context_t)1; }
 static mount_t vnode_mount(vnode_t vp) { return vp->mnt; }
@@ -814,13 +869,20 @@ static int native_cryptex_os_bind(proc_t p, user_addr_t scratch, const char *sou
     assert(strcmp(point, "/System/Library/CoreServices/MenuBarAgent.app") == 0);
     g_bind_calls++;
     g_bind_flags = flags;
-    if (g_bind_rc == 0 && g_bind_updates_verify) {
+    if (g_bind_rc == 0) {
+        g_bind_mounted = true;
         for (size_t i = 0; i < g_fs_n; ++i) {
-            if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent") == 0) {
-                g_fs[i].present = true;
+            if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app") == 0) {
                 g_fs[i].vn.mnt = &g_bind_mnt;
-                g_fs[i].vn.type = VREG;
-                g_fs[i].vn.fileid = g_bind_verify_fileid;
+            } else if (strcmp(g_fs[i].path, "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent") == 0) {
+                if (!g_bind_verify_present) {
+                    g_fs[i].present = false;
+                } else if (g_bind_updates_verify) {
+                    g_fs[i].present = true;
+                    g_fs[i].vn.mnt = &g_bind_mnt;
+                    g_fs[i].vn.type = VREG;
+                    g_fs[i].vn.fileid = g_bind_verify_fileid;
+                }
             }
         }
     }
@@ -837,9 +899,16 @@ static void reset_fs(void) {
     g_bind_calls = 0;
     g_bind_flags = 0;
     g_bind_rc = 0;
+    g_bind_mounted = false;
     g_bind_updates_verify = true;
+    g_bind_verify_present = true;
     g_bind_verify_fileid = 0x51a7f00du;
     g_getattr_err = 0;
+    g_unmount_calls = 0;
+    memset(g_unmount_flags_history, 0, sizeof(g_unmount_flags_history));
+    g_unmount_busy_once = 0;
+    g_unmount_rc = 0;
+    memset(g_scratch_path, 0, sizeof(g_scratch_path));
     g_current_proc = NULL;
     gaokun_di_enabled = 0;
     gaokun_di_stage = 0;
@@ -1104,18 +1173,53 @@ int main(void) {
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
     assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 2 && gaokun_di_status == EACCES);
 
-    /* 8. Post-mount probe seeing non-bindfs or zero fileid records stage=3 and EPERM. */
+    /* 8. Post-mount probe failure MUST unmount di_point cleanly and restore stock MenuBarAgent. */
+    /* 8a. Probe sees non-bindfs mount -> EPERM, unmounts di_point, zeroes mount/fileid. */
     reset_fs();
     g_boot_di = 1;
     g_bind_updates_verify = false;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && !g_bind_mounted);
+    assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
+    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
+    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt && g_fs[10].present);
+    assert(gaokun_di_launch_constraint_match(&child, &imgp) == false);
 
+    /* 8b. Probe sees zero fileid -> EPERM, unmounts di_point, restores stock MenuBarAgent. */
     reset_fs();
     g_boot_di = 1;
     g_bind_verify_fileid = 0;
     gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
-    assert(g_bind_calls == 1 && g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && !g_bind_mounted);
+    assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
+    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
+    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt);
+
+    /* 8c. Post-bind vnode_lookup(di_verify) fails (ENOENT) -> unmounts di_point cleanly. */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_present = false;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 1 && !g_bind_mounted);
+    assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
+    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == ENOENT);
+    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
+    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt && g_fs[10].present);
+
+    /* 8d. EBUSY on normal unmount triggers MNT_NOFOLLOW | MNT_FORCE fallback cleanly. */
+    reset_fs();
+    g_boot_di = 1;
+    g_bind_verify_fileid = 0;
+    g_unmount_busy_once = 1;
+    gaokun_dynamic_island_prepare(NULL, 0, &g_data_mnt);
+    assert(g_bind_calls == 1 && g_unmount_calls == 2 && !g_bind_mounted);
+    assert(g_unmount_flags_history[0] == MNT_NOFOLLOW);
+    assert(g_unmount_flags_history[1] == (MNT_NOFOLLOW | MNT_FORCE));
+    assert(g_live_refs == 0 && gaokun_di_stage == 3 && gaokun_di_status == EPERM);
+    assert(gaokun_di_mount == NULL && gaokun_di_exec_fileid == 0);
+    assert(g_fs[9].vn.mnt == &g_sys_mnt && g_fs[10].vn.mnt == &g_sys_mnt);
 
     puts("PASS dynamic_island_overlay_c_host (ASan/UBSan)");
     return 0;

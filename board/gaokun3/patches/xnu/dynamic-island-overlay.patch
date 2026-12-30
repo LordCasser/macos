@@ -24,7 +24,7 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9739,6 +9739,165 @@
+@@ -9739,6 +9739,202 @@
  	printf("owner Data: GPU addon memory release %d\n", native_gpu_addon_released);
  }
  
@@ -104,6 +104,36 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +	return error;
 +}
 +
++static int
++gaokun_di_unmount(proc_t p, user_addr_t scratch, const char *point, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int uerr = vnode_lookup(point, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
++	if (uerr) {
++		return uerr;
++	}
++	bool is_bindfs = (strcmp(vfs_statfs(vnode_mount(vp))->f_fstypename, "bindfs") == 0);
++	vnode_put(vp);
++	if (!is_bindfs) {
++		return EINVAL;
++	}
++	struct unmount_args uap;
++	memset(&uap, 0, sizeof(uap));
++	uap.path = scratch + 0x440;
++	uap.flags = MNT_NOFOLLOW;
++	int32_t result = 0;
++	uerr = copyout(point, uap.path, strlen(point) + 1);
++	if (uerr) {
++		return uerr;
++	}
++	uerr = unmount(p, &uap, &result);
++	if (uerr == EBUSY) {
++		uap.flags = MNT_NOFOLLOW | MNT_FORCE;
++		uerr = unmount(p, &uap, &result);
++	}
++	return uerr;
++}
++
 +static void
 +gaokun_dynamic_island_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
 +{
@@ -181,6 +211,13 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
 +		}
 +		if (!error) {
 +			__atomic_store_n(&gaokun_di_stage, 4, __ATOMIC_RELEASE);
++		} else {
++			gaokun_di_mount = NULL;
++			gaokun_di_exec_fileid = 0;
++			int uerr = gaokun_di_unmount(p, scratch, di_point, ctx);
++			if (uerr) {
++				printf("GK3DI post-bind rollback unmount rc=%d\n", uerr);
++			}
 +		}
 +	}
 +	gaokun_di_status = error;
@@ -190,7 +227,7 @@ CS_VALIDATION_CATEGORY_PLATFORM, and identifier "com.apple.MenuBarAgent".
  static int
  native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -9812,12 +9971,78 @@
+@@ -9812,12 +10008,78 @@
  	if (!error) native_owner_macos_addon_sbin(p, scratch);
  	if (!error) native_owner_macos_boot_shims(p, scratch);
  	if (!error) native_gpu_addon_release();
