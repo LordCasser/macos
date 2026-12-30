@@ -326,6 +326,7 @@ def xnu_base_patches(*, assertions=False):
             "gaokun3-16g-fullmem.patch",
             "boot-media.patch",
             "scanout.patch",
+            "scoped-bindfs-launch-constraint.patch",
             "dynamic-island-overlay.patch",
         )
     )

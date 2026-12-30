@@ -279,6 +279,7 @@ struct UncoreDemand {
     uint32_t gpuLevel = 1u;         // 0..6 (0 = DCVS inactive -> conservative L1)
     bool gpuIfpcActive = false;
     bool gpuOobHeld = true;
+    bool gpuGmuBwActive = false;    // true when GMU DRV0 HFI BW_TABLE (rows > 1) is live
 };
 
 struct VoterStats {
@@ -308,6 +309,7 @@ struct RscVoterCore {
     uint32_t uncoreTier = 3u; // 0=quiet, 1=light, 2=medium, 3=heavy
     uint64_t downHoldUntilUs = 0u;
     bool panelSwitchPin120 = false;
+    bool lastGpuGmuBwActive = false;
     bool initialized = false;
     bool faulted = false;
 
@@ -322,11 +324,13 @@ struct RscVoterCore {
     // Seed from the already-confirmed cold boot voteRsc() state.
     void init(const VoterConfig &config, uint32_t bootCx, uint32_t bootMx, uint32_t bootGfx,
               BcmPair bootMc0, BcmPair bootSh0, uint32_t bootAcv,
-              uint32_t initialStepMask = 0u, uint32_t panelHz = 120u) {
+              uint32_t initialStepMask = 0u, uint32_t panelHz = 120u,
+              bool gpuGmuBwActive = false) {
         *this = RscVoterCore{};
         cfg = config;
         stepMask = initialStepMask & kStepAll;
         lastPanelHz = (panelHz == 60u) ? 60u : 120u;
+        lastGpuGmuBwActive = gpuGmuBwActive;
         initialized = true;
 
         // Cold boot voteRsc() has already confirmed CoreRails, CoreMemory, and SystemNoc (max).
@@ -346,14 +350,20 @@ struct RscVoterCore {
 
         refreshBootKeepalive();
         refreshDisplay(lastPanelHz);
-        // Seed GPU client with boot floor until first demand tick.
+        // Seed GPU client with static GMU floor when DRV0 BW_TABLE is active,
+        // or boot L1 bandwidth floor until first demand tick when gk-gmu-bw=0.
         ClientVote gpu{};
         gpu.gfx = clampIdx(cfg.gfxBootIdx, cfg.gfxCount);
-        gpu.cx = clampIdx(kCxIdxSvs, cfg.cxCount);
-        gpu.mx = clampIdx(kMxIdxSvs, cfg.mxCount);
-        gpu.mc0 = {mc0AvgVote(900000u), mc0PeakVote(1804000u)};
-        gpu.sh0 = {sh0AvgVote(900000u), sh0PeakVote(1804000u)};
         gpu.acv = kAcvEnableMask;
+        if (gpuGmuBwActive) {
+            gpu.cx = clampIdx(cfg.cxMinFloor, cfg.cxCount);
+            gpu.mx = clampIdx(cfg.mxMinFloor, cfg.mxCount);
+        } else {
+            gpu.cx = clampIdx(kCxIdxSvs, cfg.cxCount);
+            gpu.mx = clampIdx(kMxIdxSvs, cfg.mxCount);
+            gpu.mc0 = {mc0AvgVote(900000u), mc0PeakVote(1804000u)};
+            gpu.sh0 = {sh0AvgVote(900000u), sh0PeakVote(1804000u)};
+        }
         clients[unsigned(Client::Gpu)] = gpu;
 
         // Seed Uncore client conservatively until EPSS telemetry arrives.
@@ -434,12 +444,21 @@ struct RscVoterCore {
         return u;
     }
 
+    // Classify software CPU/L3 uncore bandwidth tier (0=quiet .. 3=heavy).
+    // EPSS has its own hardware OSM/RPMh voter for CPU/L3 corners; APPS DRV2
+    // Uncore is strictly a DDR/LLCC/NoC bandwidth proxy. Gate frequency arms
+    // on cluster utilization so EPSS's 1.7 s cooldown tails after brief 20 ms
+    // desktop wakes stay at tier 0 while preserving 0 ms ramp for real P-core
+    // bursts and single-E-core streaming bandwidth (eBusy >= 220 with L3 > 1.4 GHz).
     static uint32_t classifyCpuTier(const UncoreDemand &in) {
         if (!in.perfValid) return 2u; // fail-safe interactive floor
-        if (in.pKHz > 2300000u || in.pBusyPermille >= 700u) return 3u;
-        if (in.pKHz > 1650000u || in.l3KHz > 1400000u || in.pBusyPermille >= 400u) return 2u;
-        if (in.pKHz > 1050000u || in.l3KHz > 1100000u ||
-            in.pBusyPermille >= 150u || in.eBusyPermille >= 250u) return 1u;
+        if (in.pBusyPermille >= 600u ||
+            (in.pKHz > 2300000u && in.pBusyPermille >= 220u)) return 3u;
+        if (in.pBusyPermille >= 350u ||
+            (in.pKHz > 1650000u && in.pBusyPermille >= 150u) ||
+            (in.l3KHz > 1400000u && (in.pBusyPermille >= 150u || in.eBusyPermille >= 220u)))
+            return 2u;
+        if (in.pBusyPermille >= 120u || in.eBusyPermille >= 200u) return 1u;
         return 0u;
     }
 
@@ -463,12 +482,15 @@ struct RscVoterCore {
             refreshDisplay(in.panelHz);
         }
 
-        // GPU consumer slot (coupled to DCVS OPP & IFPC GX power-collapse state).
+        // GPU consumer slot: when GMU DRV0 HFI BW_TABLE (rows > 1) is live,
+        // DRV0 already owns per-OPP SH0/MC0/ACV and GFX/MX scaling (dropping
+        // DRV0 BW to 0 on Quiet), so DRV2 holds only static GMU minimum floors.
+        // When gk-gmu-bw=0 (bandwidth_count == 1), keep the 3-tier DRV2 fallback.
+        lastGpuGmuBwActive = in.gpuGmuBwActive;
         ClientVote gpu{};
         gpu.gfx = clampIdx(cfg.gfxBootIdx, cfg.gfxCount);
         gpu.acv = kAcvEnableMask;
-        if (in.gpuIfpcActive && !in.gpuOobHeld && in.gpuLevel <= 1u) {
-            // GX is collapsed under IFPC; hold only GMU CX/MX minimum floors.
+        if (in.gpuGmuBwActive || (in.gpuIfpcActive && !in.gpuOobHeld && in.gpuLevel <= 1u)) {
             gpu.cx = clampIdx(cfg.cxMinFloor, cfg.cxCount);
             gpu.mx = clampIdx(cfg.mxMinFloor, cfg.mxCount);
         } else {

@@ -22,6 +22,11 @@ extern "C" bool gaokun_dcvs_set_input_floor(unsigned lv);
 extern "C" bool gaokun_ifpc_active(void);
 extern "C" void gaokun_ifpc_idle_tick(bool panelOff);
 extern "C" uint32_t gaokun_ifpc_sleep_cap_ms(bool panelOff);
+#ifndef GK_DCVS_CUSTOM_IRIS_HOOK
+extern "C" __attribute__((weak)) bool gaokun_iris_decode_active(void) { return false; }
+#else
+extern "C" bool gaokun_iris_decode_active(void);
+#endif
 
 extern "C" int gaokun_dcvs_read(char *,size_t);
 extern "C" void gaokun_dcvs_thermal_state(unsigned *,unsigned *);
@@ -34,6 +39,7 @@ struct State {
     unsigned inputSeq, wakeArmed, wakePending, wakes, lowPower, lpmEnabled, panelOff;
     unsigned frameBudgetOn, frameBoosts, lastFrameUs, deafCount;
     unsigned inputFloorLv, policySeq, lastSleepMs;
+    unsigned videoCalmOn, videoActive, videoCalmHits;
 };
 static State st{};
 static FenceCompleteCounter gFenceComplete{};
@@ -208,6 +214,10 @@ static void run(void *cookie,wait_result_t) {
     PE_parse_boot_argn("gk-lpm-gpu",&lpmArg,sizeof(lpmArg));
     const bool lpmEnabled=(lpmArg!=0u);
     put(st.lpmEnabled,lpmEnabled?1u:0u);
+    unsigned vidArg=1u;
+    PE_parse_boot_argn("gk-dcvs-video",&vidArg,sizeof(vidArg));
+    const bool videoCalmEnabled=(vidArg!=0u);
+    put(st.videoCalmOn,videoCalmEnabled?1u:0u);
     uint32_t submitted=get(gk_display_submit);
     uint32_t inputSeen=get(st.inputSeq);
     unsigned misses=0, faults=0;
@@ -281,13 +291,17 @@ static void run(void *cookie,wait_result_t) {
             gFenceComplete,gaokun::gaokun_runtime_hz(),frameBudgetOn && !recheck);
         const bool prevDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
         const bool lpmActive=lpmEnabled && (curLowPower!=0u);
+        const bool videoActive=videoCalmEnabled && !recheck && gaokun_iris_decode_active();
+        put(st.videoActive,videoActive?1u:0u);
         auto decision=policy.step(cur,sample.us,demand && !recheck,busy,mask,peak,valid,
                                   inputWake && !recheck,frame,
-                                  lpmActive ? kLowPowerMaxLevel : kMaxLevel);
+                                  lpmActive ? kLowPowerMaxLevel : kMaxLevel,
+                                  videoActive);
         decision=clampDecisionForLowPower(decision,lpmActive);
         if(get(st.stop))break;
         const bool nowDeaf=(policy.deafUntilUs!=0ULL && sample.us<policy.deafUntilUs);
         if(policy.frameBoosted)put(st.frameBoosts,get(st.frameBoosts)+1u);
+        if(policy.videoCalmSuppressed)put(st.videoCalmHits,get(st.videoCalmHits)+1u);
         put(st.lastFrameUs,policy.lastFrameUs);
         if(!prevDeaf && nowDeaf)put(st.deafCount,get(st.deafCount)+1u);
         put(st.reason,decision.reason);
@@ -323,7 +337,7 @@ static void run(void *cookie,wait_result_t) {
                                   window.canEarlyWake(uint64_t(sleepMs)*1000u,checkCp);
         unsigned wakeMask=0u;
         if(canEarlyWindow) {
-            const bool wantInputWake=!frameBudgetOn || (curInputFloor>floorLevel);
+            const bool wantInputWake=!frameBudgetOn || (curInputFloor>floorLevel) || policy.videoCalmActive;
             if(decision.level==floorLevel) {
                 if(policy.settledLow)
                     wakeMask=wantInputWake ? WakeInput : 0u;
@@ -447,12 +461,13 @@ extern "C" int gaokun_dcvs_read(char *text,size_t bytes) {
     const int n=snprintf(text,bytes,
         "state=%u ack=%u high=%u votes=%u reason=%u err=%u fw=%u polls=%u active=%u "
         "busy=%u bad=%u lastBad=%u cooling=%u max_dC=%u wakes=%u fb=%u fhit=%u fus=%u "
-        "deaf=%u lpm=%u inlv=%u poll=%u",
+        "deaf=%u lpm=%u inlv=%u poll=%u vid=%u vcalm=%u",
         get(st.stage),get(st.current),get(st.high),get(st.changes),get(st.reason),
         get(st.error),get(st.fwError),get(st.polls),get(st.demand),get(st.busy),
         get(st.bad),get(st.invalidReason),get(st.cooling),get(st.hottest),get(st.wakes),
         get(st.frameBudgetOn),get(st.frameBoosts),get(st.lastFrameUs),get(st.deafCount),
-        lpmActive,effectiveInputFloor(),get(st.lastSleepMs));
+        lpmActive,effectiveInputFloor(),get(st.lastSleepMs),
+        get(st.videoActive),get(st.videoCalmHits));
     return n>0 && size_t(n)<bytes?n+1:0;
 }
 

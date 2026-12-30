@@ -499,6 +499,90 @@ int main() {
     assert(acquireVideoRails(rsc, dev) == 0);
     assert(releaseVideoRails(rsc, dev) == 0);
 
+    // Calm-idle EPSS tail immunity + E-core memcpy + P-core burst + DRV0 gmu_bw delegation vs fallback:
+    {
+        char calmBuf[512]{};
+        // Dev currently has bandwidth(true) -> rows=4 -> gbw=1.
+        assert(dev.hfi.bandwidth_count == 4u);
+        assert(updateUncoreDemand(rsc, dev, quiet) == 0);
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=0 gbw=1 ") != nullptr &&
+               strstr(calmBuf, "mc0=235/3277 ") != nullptr);
+
+        // (a) 1.2 Hz EPSS cooldown tail (2.4 GHz / 1.75 GHz, pBusy=60, eBusy=120) + 60 Hz GPU L1/L6
+        //     wakes with gmu_bw live MUST emit 0 DRV2 batches and stay at tier=0!
+        hw.records.clear();
+        rsc::UncoreDemand tail = quiet;
+        tail.nowUs = 1000000ULL;
+        tail.pKHz = 2400000u; tail.l3KHz = 1689600u;
+        tail.pBusyPermille = 60u; tail.eBusyPermille = 120u;
+        tail.gpuLevel = 1u; tail.gpuOobHeld = true;
+        assert(updateUncoreDemand(rsc, dev, tail) == 0);
+        tail.nowUs = 1500000ULL;
+        tail.pKHz = 1747200u; tail.l3KHz = 1497600u;
+        tail.pBusyPermille = 25u; tail.gpuLevel = 6u;
+        assert(updateUncoreDemand(rsc, dev, tail) == 0);
+        assert(hw.records.empty());
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=0 gbw=1 ") != nullptr &&
+               strstr(calmBuf, "mc0=235/3277 ") != nullptr);
+
+        // (b) Single-E-core 64 MiB memcpy (eBusy=250, l3=1.50 GHz) ramps to tier=2 (mc0=596/9831)!
+        hw.records.clear();
+        rsc::UncoreDemand eMemcpy = quiet;
+        eMemcpy.nowUs = 2000000ULL;
+        eMemcpy.eKHz = 1670400u; eMemcpy.l3KHz = 1497600u;
+        eMemcpy.eBusyPermille = 250u; eMemcpy.pBusyPermille = 10u;
+        assert(updateUncoreDemand(rsc, dev, eMemcpy) == 0);
+        assert(!hw.records.empty());
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=2 gbw=1 ") != nullptr &&
+               strstr(calmBuf, "mc0=596/9831 ") != nullptr);
+
+        // (c) Sustained P-core burst (2.4 GHz, pBusy=220) ramps to tier=3 (mc0=1191/16383)!
+        hw.records.clear();
+        rsc::UncoreDemand pBurst = quiet;
+        pBurst.nowUs = 2100000ULL;
+        pBurst.pKHz = 2400000u; pBurst.l3KHz = 1689600u; pBurst.pBusyPermille = 220u;
+        assert(updateUncoreDemand(rsc, dev, pBurst) == 0);
+        assert(!hw.records.empty());
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=3 gbw=1 ") != nullptr &&
+               strstr(calmBuf, "mc0=1191/16383 ") != nullptr);
+
+        // Step cleanly back to tier=0 after 500 ms quiet.
+        rsc::UncoreDemand qAfter = quiet;
+        qAfter.nowUs = 2700000ULL;
+        assert(updateUncoreDemand(rsc, dev, qAfter) == 0);
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=0 gbw=1 ") != nullptr &&
+               strstr(calmBuf, "mc0=235/3277 ") != nullptr);
+
+        // (d) Simulate gk-gmu-bw=0 (bandwidth_count==1): gbw=0 restores legacy 3-tier GPU DRV2 votes!
+        bandwidth(false);
+        assert(dev.hfi.bandwidth_count == 1u);
+        rsc::UncoreDemand gpuFb = qAfter;
+        gpuFb.nowUs = 2800000ULL;
+        gpuFb.gpuLevel = 1u; gpuFb.gpuOobHeld = true;
+        assert(updateUncoreDemand(rsc, dev, gpuFb) == 0);
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=0 gbw=0 ") != nullptr &&
+               strstr(calmBuf, "mc0=235/3437 ") != nullptr);
+        gpuFb.nowUs = 2900000ULL;
+        gpuFb.gpuLevel = 6u;
+        assert(updateUncoreDemand(rsc, dev, gpuFb) == 0);
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "mc0=1310/16383 ") != nullptr);
+
+        // Restore bandwidth(true) and quiet 60 Hz state.
+        bandwidth(true);
+        qAfter.nowUs = 3500000ULL;
+        assert(updateUncoreDemand(rsc, dev, qAfter) == 0);
+        assert(formatRscStatus(calmBuf, sizeof(calmBuf)) > 0);
+        assert(strstr(calmBuf, "tier=0 gbw=1 ") != nullptr &&
+               strstr(calmBuf, "mc0=235/3277 ") != nullptr);
+    }
+
     // Multi-threaded contention stress on REAL GaokunRsc.cpp (ZERO -62 contention errors!).
     std::vector<std::thread> workers;
     for (int t = 0; t < 4; ++t) {
@@ -514,17 +598,20 @@ int main() {
                     assert(voteCoverRails(rsc, dev.lease.cmdDb) == 0);
                 } else {
                     rsc::UncoreDemand d = quiet;
-                    d.nowUs = uint64_t(i + 1) * 600000ULL;
+                    d.nowUs = 4000000ULL + uint64_t(i + 1) * 600000ULL;
                     d.panelHz = (i & 1) ? 60u : 120u;
                     d.pKHz = (i & 2) ? 2500000u : 825600u;
+                    d.pBusyPermille = (i & 2) ? 700u : 20u;
                     assert(updateUncoreDemand(rsc, dev, d) == 0);
                 }
             }
         });
     }
     for (auto &w : workers) w.join();
-    assert(formatRscStatus(buf, sizeof(buf)) > 0);
-    assert(strstr(buf, "iris=0 pas=0 ") != nullptr && strstr(buf, "fault=0 ") != nullptr);
+    const int finalLen = formatRscStatus(buf, sizeof(buf));
+    assert(finalLen > 0 && finalLen < 400);
+    assert(strstr(buf, "iris=0 pas=0 ") != nullptr && strstr(buf, "fault=0 ") != nullptr &&
+           strstr(buf, "gbw=1 ") != nullptr);
     printf("PASS real GaokunRsc.cpp integration (%u TCS batches, 0 -62 drops)\n",
            hw.txCount.load());
     return 0;
@@ -772,6 +859,9 @@ class TestRscVoterIntegration(unittest.TestCase):
         self.assertIn("Drv2LockGuard", RSC_CPP)
         self.assertIn("IOLockLock", RSC_CPP)
         self.assertIn("IOLockUnlock", RSC_CPP)
+        self.assertIn("d.hfi.bandwidth_count > 1u", RSC_CPP)
+        self.assertIn("gbw=%u", RSC_CPP)
+        self.assertIn("gpuGmuBwActive", (ROOT / "board/gaokun3/native/GaokunRscVoter.h").read_text())
 
         # 3. 9f19aa3 kVideoBudgetHold / prePowerHold preserved and release strictly after trial.finish.
         self.assertIn("gaokun_video_supply_acquire()", VIDEO_CPP)

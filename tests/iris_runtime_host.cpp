@@ -335,33 +335,39 @@ int main(int argc, char **argv) {
     const unsigned gpuBefore=gpuSubmitWakeCalls.load();
     assert(!qcom_iris_core_get(core) && !qcom_iris_core_get(core));
     assert(owner.running && core->usage==2 && owner.cycles==1);
+    assert(!gaokun_iris_decode_active());
     assert(mediaBurstCalls.load()==burstsBefore+1u && mediaBurstLastMs.load()==180u);
     assert(gpuSubmitWakeCalls.load()==gpuBefore+1u);
     {
-        // Attach a 1080p60 session -> must stay at 240 MHz (0 switches).
+        // Attach a 1080p60 session -> must stay at 240 MHz (0 switches) and publish decodeActive=true.
         qcom_iris_session s1080{};
         s1080.state=QcomIrisStreaming;
         s1080.src_width=1920u; s1080.src_height=1088u;
         s1080.g1.rate_measured=true; s1080.g1.measured_fps=60u;
         core->sessions[0]=&s1080;
+        until([]{return gaokun_iris_decode_active();});
         IOLockUnlock(lock);
         IOSleep(15);
         IOLockLock(lock);
         assert(__atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==240u);
         assert(__atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED)==0u);
+        assert(gaokun_iris_decode_active());
         // Upgrade to 4K60 HEVC Main10 -> must dynamically scale up to 444 MHz (1332 MHz PLL0)!
         s1080.src_width=3840u; s1080.src_height=2160u;
         s1080.caps[QcomIrisCapBitDepth].value=0xa000au;
         until([]{return __atomic_load_n(&dvfs.coreMHz,__ATOMIC_ACQUIRE)==444u;});
         assert(__atomic_load_n(&dvfs.sourceMHz,__ATOMIC_ACQUIRE)==1332u);
         assert(__atomic_load_n(&dvfs.switches,__ATOMIC_RELAXED)>=1u);
+        assert(gaokun_iris_decode_active());
         char dvfsRow[256]{};
         assert(gaokun_video_dvfs_read(dvfsRow,sizeof(dvfsRow))>0 &&
                strstr(dvfsRow,"GK3VDVFS en=1 burst=1 mhz=444 src=1332")!=nullptr);
-        // Idle paused session advances its rate_window_ms without reporting demand so resume gets a fresh 500ms window.
+        // Idle paused session advances its rate_window_ms without reporting demand or decodeActive.
         s1080.g1.measured_fps=0u; s1080.g1.queued_frames=0u; s1080.g1.rate_window_ms=1ULL;
-        assert(computeVideoDemandLocked(5000ULL)==0u && s1080.g1.rate_window_ms==5000ULL);
+        bool decPaused=true;
+        assert(computeVideoDemandLocked(5000ULL,&decPaused)==0u && !decPaused && s1080.g1.rate_window_ms==5000ULL);
         core->sessions[0]=nullptr;
+        until([]{return !gaokun_iris_decode_active();});
     }
     // Verify gk-media-burst=0 suppresses bursts cleanly.
     __atomic_store_n(&gMediaBurstCached,0,__ATOMIC_RELEASE);

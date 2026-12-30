@@ -160,7 +160,7 @@ void clear_wait(thread_t, wait_result_t) {}
 void thread_wakeup(event_t) { ++gWakeupCalls; }
 
 static std::string readDcvs() {
-    char buf[384]{};
+    char buf[512]{};
     const int n = gaokun_dcvs_read(buf, sizeof(buf));
     assert(n > 0 && n <= int(sizeof(buf)));
     return std::string(buf);
@@ -393,6 +393,343 @@ class TestGpuP0bDcvsIfpc(unittest.TestCase):
             ], check=True)
             res = subprocess.run([exe], capture_output=True, text=True, check=True)
             self.assertIn("PASS GaokunDcvs.inc + BurstLease P0-B", res.stdout)
+
+    def test_dcvs_inc_video_calm_and_rollback_under_asan(self) -> None:
+        """Compile real gpu/native/GaokunDcvs.inc with GK_DCVS_CUSTOM_IRIS_HOOK=1
+        and 4-row GMU BW_TABLE under ASan/UBSan to verify calm video stays at L1/BW1,
+        WakeSubmit does not spam wakes, WakeInput exits video-calm in 0 ms to L6/BW3,
+        and gk-dcvs-video=0 restores exact legacy 120 Hz behavior."""
+        video_harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <utility>
+#include <vector>
+
+#define GK_DCVS_CUSTOM_IRIS_HOOK 1
+#include "GaokunGpuIfpc.h"
+
+struct StopDcvs {};
+static uint64_t gNowUs = 100000ULL;
+static int gTempDeciC = 450;
+static unsigned gBusyPctMock = 10u;
+static bool gIrisDecodeActive = false;
+static unsigned gBootDcvsVideo = 1u;
+static uint32_t gLastTimeoutMs = 0u;
+static unsigned gWakeupCalls = 0u;
+static unsigned gStep = 0u;
+static std::vector<std::pair<unsigned, unsigned>> gVotes; // (level, bw_index)
+static bool gRollbackMode = false;
+
+static uint64_t mach_absolute_time(void) { return gNowUs * 1000ULL; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void IOSleep(unsigned) {}
+static bool gaokun_rotation_active(void) { return true; }
+static unsigned gaokun_gpuss_temperature(int *peak) { if (peak) *peak = gTempDeciC; return 255u; }
+
+struct LivePanel { bool orderedScan = true; bool timed = false; };
+static LivePanel gPanel{};
+static LivePanel *livePanel = &gPanel;
+
+struct A690GmuHfi { bool poisoned = false; uint32_t pending_header = 0; void *cookie = nullptr; };
+struct A690GmuStartup { bool completed = true; };
+struct A690GmuDevice { bool poisoned = false; A690GmuHfi hfi{}; A690GmuStartup startup{}; };
+struct GxState { bool gx_on = true; uint32_t vote_status = 0, vote_error = 0; };
+struct HfiGpuEntry { uint64_t hz = 0; };
+struct HfiTable { unsigned gpu_count = 9; unsigned bandwidth_count = 4; HfiGpuEntry gpu[9]{}; uint32_t ddr_data[16][8]{}; };
+struct Device { A690GmuDevice gmu{}; GxState gx{}; HfiTable hfi{}; };
+struct Rsc {};
+struct Platform { Device *device = nullptr; Rsc rsc{}; unsigned io[8]{}; };
+
+enum { AdrenoHfiSuccess = 0 };
+static int AdrenoHfiExchange(A690GmuHfi *, unsigned cmd, const uint32_t *req, size_t n,
+                             unsigned, int (*)(void *), uint32_t *, size_t, size_t *outCnt, uint32_t *err) {
+    assert(cmd == 30u && n == 3u && req[0] == 1u);
+    gVotes.push_back({req[1], req[2]});
+    if (outCnt) *outCnt = 0;
+    if (err) *err = 0;
+    return AdrenoHfiSuccess;
+}
+
+extern "C" {
+uint32_t gk_display_submit = 1u;
+bool gaokun_ifpc_active(void) { return true; }
+void gaokun_ifpc_idle_tick(bool) {}
+uint32_t gaokun_ifpc_sleep_cap_ms(bool) { return 0u; }
+bool gaokun_iris_decode_active(void) { return gIrisDecodeActive; }
+}
+
+namespace gaokun {
+static bool dcvsBudget(const Rsc &, const Device &, unsigned lv) { return lv >= 1u && lv <= 6u; }
+static void publishPerfStats(unsigned, bool, unsigned, uint64_t, bool) {}
+static unsigned gaokun_runtime_hz(void) { return 120u; }
+namespace telemetry {
+static bool accessible(const Platform &, bool) { return true; }
+static bool word(unsigned, unsigned off, uint32_t &out) {
+    if (off == 0x5000) { out = 0u; return true; }
+    if (off == 0x5180) { out = 1u; return true; }
+    if (off == 0x5192) { out = 0u; return true; }
+    if (off == 0x50e8) { out = 0xf11u; return true; }
+    out = 0u; return true;
+}
+static uint64_t gXo = 1920000ULL, gCp = 10000000ULL, gBusy = 1000000ULL;
+static uint64_t gLastReadUs = 0ULL;
+} // namespace telemetry
+} // namespace gaokun
+
+#include "GaokunDcvs.h"
+namespace gaokun::telemetry {
+static unsigned readCounters(const Platform &, Counters &c, bool) {
+    const uint64_t dt = gLastReadUs ? (gNowUs - gLastReadUs) : 20000ULL;
+    gLastReadUs = gNowUs;
+    const uint64_t ticks = dt * 192ULL / 10ULL;
+    gXo += ticks;
+    gBusy += ticks * gBusyPctMock / 100ULL;
+    gCp += ticks * 20ULL;
+    c.xo = gXo; c.cp = gCp; c.busy = gBusy; c.table = 0; c.done = 10; c.skew = 10;
+    return 0u;
+}
+} // namespace gaokun::telemetry
+
+using namespace gaokun;
+#include "GaokunDcvs.inc"
+
+bool PE_parse_boot_argn(const char *arg, void *out, int len) {
+    if (!strcmp(arg, "gk-dcvs-video") && out && len >= 4) {
+        *(unsigned *)out = gBootDcvsVideo;
+        return true;
+    }
+    return false;
+}
+thread_t current_thread(void) { return nullptr; }
+void thread_set_thread_name(thread_t, const char *) {}
+kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *) { return KERN_SUCCESS; }
+void thread_deallocate(thread_t) {}
+void thread_terminate(thread_t) { throw StopDcvs{}; }
+void clear_wait(thread_t, wait_result_t) {}
+void thread_wakeup(event_t) { ++gWakeupCalls; }
+
+static std::string readDcvs() {
+    char buf[512]{};
+    const int n = gaokun_dcvs_read(buf, sizeof(buf));
+    assert(n > 0 && n <= int(sizeof(buf)));
+    return std::string(buf);
+}
+
+wait_result_t assert_wait_timeout(event_t, int, uint32_t interval, uint32_t) {
+    gLastTimeoutMs = interval;
+    return THREAD_WAITING;
+}
+
+wait_result_t thread_block(thread_continue_t) {
+    ++gStep;
+    if (gRollbackMode) {
+        if (gStep == 1u) {
+            // Seed ReadingWindow.
+            gNowUs += gLastTimeoutMs * 1000ULL;
+            gIrisDecodeActive = true;
+            gBusyPctMock = 10u;
+            ++gk_display_submit;
+            gaokun_dcvs_observe_fence_complete(8500u);
+            return THREAD_TIMED_OUT;
+        }
+        // With gk-dcvs-video=0, 8.5 ms 120 Hz frame immediately boosts to L6 + BW3 and reports vid=0 vcalm=0!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
+        assert(!gVotes.empty() && gVotes.back().first == 6u && gVotes.back().second == 3u);
+        const auto s = readDcvs();
+        assert(s.find("vid=0 vcalm=0") != std::string::npos);
+        gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
+        return THREAD_AWAKENED;
+    }
+
+    // Active video-calm mode (default gk-dcvs-video=1):
+    if (gStep == 1u) {
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        gIrisDecodeActive = true;
+        gBusyPctMock = 10u;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(8500u); // 8.5 ms > kOver120Us, < kTarget60Us
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep >= 2u && gStep <= 6u) {
+        // Every calm video frame + isolated 1-poll 13 ms subtitle redraw MUST stay strictly at L1/BW1!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gVotes.empty()); // Zero upward OPP/BW votes from boot L1/BW1!
+        assert(gLastTimeoutMs == 50u); // Calm 50 ms floor poll!
+        // Submit notification while settled at L1 under calm video MUST NOT spam WakeSubmit!
+        const unsigned wakesBefore = gWakeupCalls;
+        ++gk_display_submit;
+        gaokun_dcvs_notify_submit();
+        assert(gWakeupCalls == wakesBefore);
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        gaokun_dcvs_observe_fence_complete(gStep == 4u ? 13000u : 8500u);
+        return THREAD_TIMED_OUT;
+    }
+    if (gStep == 7u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gVotes.empty());
+        const auto s = readDcvs();
+        assert(s.find("vid=1 ") != std::string::npos);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits) >= 5u);
+        // Real causal order: touch IRQ calls gaokun_dcvs_notify_input() BEFORE
+        // WindowServer submits the gesture's first GPU frame (gk_display_submit unchanged).
+        // WakeInput MUST wake run() in 0 ms!
+        const unsigned wakesBefore = gWakeupCalls;
+        gNowUs += 5000ULL;
+        gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore + 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gStep == 8u) {
+        // After WakeInput with submitted=false: still at L1, WakeInput is now DISARMED
+        // (zero HID wake storm!) and WakeSubmit is ARMED for the gesture's first GPU frame!
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gVotes.empty());
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        // Fire 10 rapid HID packets while at L1 during videoActive=true, recentInput=true:
+        // MUST cause ZERO WakeInput wakeups!
+        const unsigned wakesBefore = gWakeupCalls;
+        for (unsigned i = 0u; i < 10u; ++i) gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore);
+        // 3 ms later, WindowServer submits the gesture's first GPU frame -> WakeSubmit wakes in 0 ms!
+        gNowUs += 3000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(8500u);
+        gaokun_dcvs_notify_submit();
+        assert(gWakeupCalls == wakesBefore + 1u);
+        return THREAD_AWAKENED;
+    }
+    if (gStep == 9u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 6u);
+        assert(!gVotes.empty() && gVotes.back().first == 6u && gVotes.back().second == 3u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        // Transition to continuous light cursor/trackpad glide (8% busy, 1.5 ms frame)
+        // during active video playback until DCVS steps cleanly down L6 -> L1 (settledLow=true).
+        gBusyPctMock = 8u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(1500u);
+        gaokun_dcvs_notify_input();
+        return THREAD_TIMED_OUT;
+    }
+    static unsigned gSettledPhase = 0u;
+    static unsigned gQuietPolls = 0u;
+    static unsigned gCalmHitsBeforeRearm = 0u;
+    if (gSettledPhase == 0u) {
+        if (gaokun::dcvs::get(gaokun::dcvs::st.current) > 1u) {
+            assert(gStep < 45u);
+            gNowUs += gLastTimeoutMs * 1000ULL;
+            ++gk_display_submit;
+            gaokun_dcvs_observe_fence_complete(1500u);
+            gaokun_dcvs_notify_input();
+            return THREAD_TIMED_OUT;
+        }
+        // Back at L1 (settledLow=true, videoActive=true, recentInput=true):
+        // 10 rapid 4-8 ms HID packets MUST trigger ZERO WakeInput storms!
+        const unsigned wakesBefore = gWakeupCalls;
+        for (unsigned i = 0u; i < 10u; ++i) gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+        gSettledPhase = 1u;
+        gQuietPolls = 0u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(1500u);
+        return THREAD_TIMED_OUT;
+    }
+    if (gSettledPhase == 1u) {
+        // Stop input and wait > 1.0 s (kVideoInputGraceUs) at L1 so videoCalm re-engages.
+        ++gQuietPolls;
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        if (gQuietPolls <= 22u) {
+            gNowUs += gLastTimeoutMs * 1000ULL;
+            ++gk_display_submit;
+            gaokun_dcvs_observe_fence_complete(1500u);
+            return THREAD_TIMED_OUT;
+        }
+        // Grace expired: feed an 8.5 ms calm video frame and verify videoCalm re-engages.
+        gCalmHitsBeforeRearm = gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits);
+        gSettledPhase = 2u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        ++gk_display_submit;
+        gaokun_dcvs_observe_fence_complete(8500u);
+        return THREAD_TIMED_OUT;
+    }
+    if (gSettledPhase == 2u) {
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.current) == 1u);
+        assert(gaokun::dcvs::get(gaokun::dcvs::st.videoCalmHits) > gCalmHitsBeforeRearm);
+        // WakeSubmit MUST be disarmed again and WakeInput MUST be re-armed!
+        const unsigned wakesBefore = gWakeupCalls;
+        ++gk_display_submit;
+        gaokun_dcvs_notify_submit();
+        assert(gWakeupCalls == wakesBefore);
+        gNowUs += 5000ULL;
+        gaokun_dcvs_notify_input();
+        assert(gWakeupCalls == wakesBefore + 1u);
+        gSettledPhase = 3u;
+        return THREAD_AWAKENED;
+    }
+    if (gSettledPhase == 3u) {
+        // Turn video off -> vid=0 reported cleanly.
+        gIrisDecodeActive = false;
+        gSettledPhase = 4u;
+        gNowUs += gLastTimeoutMs * 1000ULL;
+        return THREAD_TIMED_OUT;
+    }
+    if (gSettledPhase == 4u) {
+        const auto s = readDcvs();
+        assert(s.find("vid=0 ") != std::string::npos);
+        gaokun::dcvs::put(gaokun::dcvs::st.stop, 1u);
+        return THREAD_AWAKENED;
+    }
+    assert(false);
+    return THREAD_AWAKENED;
+}
+
+int main(int argc, char **argv) {
+    (void)&gaokun::dcvs::sample;
+    gRollbackMode = (argc > 1 && !strcmp(argv[1], "rollback"));
+    gBootDcvsVideo = gRollbackMode ? 0u : 1u;
+    Device dev{};
+    dev.gmu.hfi.cookie = &dev.gmu;
+    dev.hfi.gpu[1].hz = 270000000ULL;
+    dev.hfi.bandwidth_count = 4u;
+    Platform plat{};
+    plat.device = &dev;
+
+    gaokun::dcvs::put(gaokun::dcvs::st.current, gaokun::dcvs::floorLevel);
+    gaokun::dcvs::put(gaokun::dcvs::st.high, gaokun::dcvs::floorLevel);
+    gaokun::dcvs::put(gaokun::dcvs::st.stage, gaokun::dcvs::Running);
+
+    try { gaokun::dcvs::run(&plat, 0); } catch (const StopDcvs &) {}
+    assert(gaokun::dcvs::get(gaokun::dcvs::st.error) == 0u);
+    assert(gaokun::dcvs::get(gaokun::dcvs::st.bad) == 0u);
+    printf("PASS GaokunDcvs.inc video-calm %s\n", gRollbackMode ? "rollback" : "active");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="p0b-dcvs-video-") as td:
+            work = Path(td)
+            stubs = work / "stubs"
+            for rel, text in STUBS.items():
+                p = stubs / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+            src = work / "video_calm_dcvs_host.cpp"
+            exe = work / "video_calm_dcvs_host"
+            src.write_text(video_harness)
+            subprocess.run([
+                "clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-parameter",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-I", stubs, "-I", ROOT / "gpu/native",
+                src, "-o", exe,
+            ], check=True)
+            for mode in ("active", "rollback"):
+                res = subprocess.run([exe, mode], capture_output=True, text=True, check=True)
+                self.assertIn(f"PASS GaokunDcvs.inc video-calm {mode}", res.stdout)
 
 
 if __name__ == "__main__":

@@ -464,6 +464,35 @@ class TestGpuMenu(unittest.TestCase):
             kernel.read_bytes.return_value = b"gk-wifi-ps\0GaokunWifiPs\0"
             package.validate_gpu_options(package.effective(f"gk-wifi-ps={value}"), kernel)
 
+    def test_dcvs_video_option_and_kernel_support(self):
+        daily = (ROOT / "board/gaokun3/configs/rework-daily.args").read_text().strip()
+        profile = (ROOT / "board/gaokun3/native/GaokunProfile.def").read_text()
+        self.assertEqual(package.DCVS_VIDEO, "gk-dcvs-video")
+        self.assertIn(package.DCVS_VIDEO, package.EXPERIMENTS)
+        self.assertNotIn("gk-dcvs-video", self.arguments(daily))
+        self.assertNotIn("gk-dcvs-video", profile)
+        self.assertNotIn("gk-dcvs-video", self.arguments(UBWC))
+        for value in ("0", "1"):
+            self.assertEqual(self.arguments(f"{UBWC} gk-dcvs-video={value}")["gk-dcvs-video"], value)
+            self.assertEqual(package.options(f"gk-dcvs-video={value}")["gk-dcvs-video"], value)
+        for bad in ("gk-dcvs-video=2", "gk-dcvs-video=yes", "gk-dcvs-video=", "gk-dcvs-video=0 gk-dcvs-video=1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.options(bad)
+
+        kernel = mock.Mock()
+        # Omitting gk-dcvs-video keeps old kernels valid without reading bytes.
+        package.validate_gpu_options({}, kernel)
+        kernel.read_bytes.assert_not_called()
+
+        # Both gk-dcvs-video=0 and gk-dcvs-video=1 require a capable kernel carrying both markers.
+        for value in ("0", "1"):
+            for stale in (b"", b"gk-dcvs-video\0", b"vcalm=%u"):
+                kernel.read_bytes.return_value = stale
+                with self.subTest(value=value, stale=stale), self.assertRaises(ValueError):
+                    package.validate_gpu_options(package.effective(f"gk-dcvs-video={value}"), kernel)
+            kernel.read_bytes.return_value = b"gk-dcvs-video\0vcalm=%u"
+            package.validate_gpu_options(package.effective(f"gk-dcvs-video={value}"), kernel)
+
 
 if __name__ == "__main__":
     unittest.main()

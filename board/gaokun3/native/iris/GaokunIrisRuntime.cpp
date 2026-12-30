@@ -34,6 +34,7 @@ extern "C" volatile uint32_t vt_host_frames_out, vt_host_errors;
 extern "C" volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped, vt_host_error_stage, vt_host_dbuf_cancelled;
 extern "C" volatile int32_t vt_host_error_value;
 extern "C" bool gaokun_iris_hevc_enabled();
+extern "C" bool gaokun_iris_decode_active(void);
 extern "C" int gaokun_vt_info_read(char *,size_t);
 extern "C" int gaokun_video_dvfs_read(char *,size_t);
 extern "C" void gk_iris_notify_media_burst(void);
@@ -72,7 +73,7 @@ unsigned mask=0, offered=0;
 unsigned qualified() {return __atomic_load_n(&mask,__ATOMIC_ACQUIRE);}
 int gVccDvfsCached=-1, gMediaBurstCached=-1;
 struct DvfsStats {
-    uint32_t coreMHz=0, sourceMHz=0, demandMHz=0;
+    uint32_t coreMHz=0, sourceMHz=0, demandMHz=0, decodeActive=0;
     uint32_t switches=0, errors=0, bursts=0;
 } dvfs{};
 
@@ -109,13 +110,19 @@ uint64_t nowMs() {
     return mach_absolute_time()/1000000ULL;
 #endif
 }
-uint32_t computeVideoDemandLocked(uint64_t now) {
+uint32_t computeVideoDemandLocked(uint64_t now, bool *decodeActiveOut=nullptr) {
     uint64_t total=0;
+    bool hasActiveDecoder=false;
+    bool hasActiveEncoder=false;
     for (auto *s:owner.api.sessions) {
         if (!s || s->g1.closing || s->state==QcomIrisDeinit || s->state==QcomIrisError) continue;
 #ifdef GK3_IRIS_AVC
         // Raw NV12 bandwidth is not a compressed decoder demand.
-        if (s->encoder) return kVideoMaxCoreHz;
+        if (s->encoder) {
+            hasActiveEncoder=true;
+            total=kVideoMaxCoreHz;
+            continue;
+        }
 #endif
         const uint32_t w=s->src_width ? s->src_width : s->dst_width;
         const uint32_t h=s->src_height ? s->src_height : s->dst_height;
@@ -142,6 +149,7 @@ uint32_t computeVideoDemandLocked(uint64_t now) {
             g.rate_window_ms=now;
             continue;
         }
+        hasActiveDecoder=true;
         SessionDemand d{};
         d.width=w;
         d.height=h;
@@ -156,8 +164,9 @@ uint32_t computeVideoDemandLocked(uint64_t now) {
             d.peakFrameBytes=g.queued_peak_bytes;
         }
         total+=calculateSessionCoreHz(d);
-        if (total>=kVideoMaxCoreHz) return kVideoMaxCoreHz;
+        if (total>=kVideoMaxCoreHz) total=kVideoMaxCoreHz;
     }
+    if (decodeActiveOut) *decodeActiveOut=(hasActiveDecoder && !hasActiveEncoder);
     return uint32_t(total);
 }
 
@@ -387,8 +396,10 @@ int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
         else if (!idle) idle=deadline(QCOM_IRIS_AUTOSUSPEND_MS);
         else if (mach_absolute_time()>=idle) break;
         const uint64_t tMs=nowMs();
-        const uint32_t demandHz=computeVideoDemandLocked(tMs);
+        bool decActive=false;
+        const uint32_t demandHz=computeVideoDemandLocked(tMs,&decActive);
         __atomic_store_n(&dvfs.demandMHz,demandHz/1000000u,__ATOMIC_RELEASE);
+        __atomic_store_n(&dvfs.decodeActive,decActive?1u:0u,__ATOMIC_RELEASE);
         const uint32_t targetHz=gov.step(tMs,demandHz);
         const bool needRate=clocks && !clocksDisabled && gov.enabled &&
                             clocks->run.cc.configured && clocks->run.cc.controller_on &&
@@ -425,6 +436,7 @@ int pump(gen1::iris_core &core, const VideoShutdown *clocks) {
     __atomic_store_n(&dvfs.coreMHz,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&dvfs.sourceMHz,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&dvfs.demandMHz,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&dvfs.decodeActive,0u,__ATOMIC_RELEASE);
     owner.transport=nullptr;
     owner.winding=true; owner.running=false;
     const bool ok=!owner.fault;
@@ -471,6 +483,9 @@ extern "C" bool gaokun_iris_vp9_enabled() {
 }
 extern "C" bool gaokun_iris_hevc_enabled() {
     return __atomic_load_n(&online,__ATOMIC_ACQUIRE) && (offered&6)==6;
+}
+extern "C" bool gaokun_iris_decode_active(void) {
+    return __atomic_load_n(&dvfs.decodeActive,__ATOMIC_ACQUIRE)!=0u;
 }
 extern "C" void gk_iris_quarantine(qcom_iris_session *,uint32_t code) {
     if (code==HFI_MSG_SESSION_FLUSH && !owner.fault && owner.running) owner.lostFlush=true;

@@ -349,7 +349,7 @@ int initRscVoter(const Rsc &owner, const Device &d, uint32_t initialStepMask, ui
     const rsc::BcmPair bootMc0{owner.lease.average[0], d.grant.mc0};
     const rsc::BcmPair bootSh0{owner.lease.average[1], d.grant.sh0};
     gVoter.init(cfg, d.grant.cx, d.grant.mx, d.grant.gfx, bootMc0, bootSh0, d.grant.acv,
-                initialStepMask, panelHz);
+                initialStepMask, panelHz, d.hfi.bandwidth_count > 1u);
     return syncVoterLocked(owner);
 }
 
@@ -402,7 +402,9 @@ int updateUncoreDemand(const Rsc &owner, const Device &d, const rsc::UncoreDeman
     if (!lock) return -62;
     Drv2LockGuard guard(lock);
     if (!gVoter.initialized) return -4;
-    gVoter.updateDemand(demand);
+    rsc::UncoreDemand effective = demand;
+    effective.gpuGmuBwActive = (d.hfi.bandwidth_count > 1u);
+    gVoter.updateDemand(effective);
     return syncVoterLocked(owner);
 }
 
@@ -433,7 +435,11 @@ int setUncoreStepMask(const Rsc &owner, const Device &d, uint32_t mask,
     if (!lock) return -62;
     Drv2LockGuard guard(lock);
     if (!gVoter.initialized) return -4;
-    if (demand) gVoter.updateDemand(*demand);
+    if (demand) {
+        rsc::UncoreDemand effective = *demand;
+        effective.gpuGmuBwActive = (d.hfi.bandwidth_count > 1u);
+        gVoter.updateDemand(effective);
+    }
     gVoter.setStepMask(mask);
     return syncVoterLocked(owner);
 }
@@ -463,13 +469,14 @@ int formatRscStatus(char *out, size_t cap) {
         out, cap,
         "ok=%u fault=%u mask=%x cx=%u mx=%u gfx=%u mmcx=%u mc0=%u/%u sh0=%u/%u "
         "sn0=%u/%u sn4=%u/%u ce0=%u/%u cn1=%u/%u mm1=%u/%u "
-        "iris=%u pas=%u hz=%u tier=%u commits=%u skips=%u tx=%u err=%u last=%d",
+        "iris=%u pas=%u hz=%u tier=%u gbw=%u commits=%u skips=%u tx=%u err=%u last=%d",
         1u, gVoter.faulted ? 1u : 0u, gVoter.stepMask,
         c.cx, c.mx, c.gfx, c.mmcx,
         c.mc0.avg, c.mc0.peak, c.sh0.avg, c.sh0.peak,
         c.sn0.avg, c.sn0.peak, c.sn4.avg, c.sn4.peak, c.ce0.avg, c.ce0.peak,
         c.cn1.avg, c.cn1.peak, c.mm1.avg, c.mm1.peak,
         gVoter.irisRefCount, gVoter.scmPasRefCount, gVoter.lastPanelHz, gVoter.uncoreTier,
+        gVoter.lastGpuGmuBwActive ? 1u : 0u,
         s.commits, s.noopSkips, s.batchesSent, s.errors, s.lastError);
     return n > 0 && size_t(n) < cap ? n + 1 : 0;
 }

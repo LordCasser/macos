@@ -586,6 +586,166 @@ void testPanelHzUpshiftFailureRollbackAndRetry() {
     assert(v.budgetSatisfies(0u, 0u, 1u));
 }
 
+void testCalmIdleVsBurstAndGmuBwDelegation() {
+    // 1. 120 Hz bright-screen idle with 1.2 Hz 20 ms desktop wakes + EPSS 1.7 s Gear 5/4/3
+    //    cooldown tails (pAvg <= 80‰, eAvg <= 160‰) + GPU L1/L2 IFPC wakes under gmu_bw:
+    //    MUST dwell at tier 0 with ZERO DRV2 TCS commits for the entire 30 s window!
+    {
+        RscVoterCore v{};
+        v.init(makeConfig(), 8u, 9u, 1u, {kBcmMaxVote, kBcmMaxVote}, {kBcmMaxVote, kBcmMaxVote},
+               kAcvEnableMask, kStepAll, 120u, true);
+        assert(v.lastGpuGmuBwActive);
+
+        // Settle cleanly to tier 0 @ 120 Hz.
+        UncoreDemand calm{};
+        calm.nowUs = 0ULL;
+        calm.panelHz = 120u;
+        calm.perfValid = true;
+        calm.eKHz = 300000u;
+        calm.pKHz = 825600u;
+        calm.l3KHz = 960000u;
+        calm.eBusyPermille = 60u;
+        calm.pBusyPermille = 15u;
+        calm.gpuLevel = 1u;
+        calm.gpuIfpcActive = true;
+        calm.gpuOobHeld = false;
+        calm.gpuGmuBwActive = true;
+        v.updateDemand(calm);
+        assert(v.uncoreTier == 0u);
+        assert(v.sync([](const PlannedBatch &) { return 0; }) == 0);
+        assert(v.committed.cx == kCxIdxSvs && v.committed.mx == kMxIdxSvs);
+        assert(v.committed.mc0.avg == kMc0Display120Avg && v.committed.mc0.peak == kMc0Display120Peak);
+        assert(v.committed.sh0.avg == kSh0DisplayAvg && v.committed.sh0.peak == kSh0DisplayPeak);
+
+        unsigned commits30s = 0u;
+        auto countSend = [&](const PlannedBatch &) -> int {
+            ++commits30s;
+            return 0;
+        };
+        // Simulate 30 s at 50 ms polls (600 ticks), injecting a 1.2 Hz (every 850 ms)
+        // desktop wake that pushes EPSS Gear 5 -> Gear 4 (500 ms) -> Gear 3 (1200 ms)
+        // and toggles GPU IFPC OOB / brief L2 while actual cluster busy stays idle.
+        for (uint64_t ms = 50ULL; ms <= 30000ULL; ms += 50ULL) {
+            const uint64_t phase = ms % 850ULL;
+            UncoreDemand d = calm;
+            d.nowUs = ms * 1000ULL;
+            if (phase < 50ULL) {
+                d.pKHz = 2688000u; d.l3KHz = 1689600u; d.pBusyPermille = 80u; d.eBusyPermille = 140u;
+                d.gpuLevel = 2u; d.gpuOobHeld = true;
+            } else if (phase < 500ULL) {
+                d.pKHz = 2400000u; d.l3KHz = 1689600u; d.pBusyPermille = 45u; d.eBusyPermille = 160u;
+                d.gpuLevel = 1u; d.gpuOobHeld = (phase < 150ULL);
+            } else {
+                d.pKHz = 1747200u; d.l3KHz = 1497600u; d.pBusyPermille = 20u; d.eBusyPermille = 120u;
+                d.gpuLevel = 1u; d.gpuOobHeld = false;
+            }
+            v.updateDemand(d);
+            assert(v.uncoreTier == 0u);
+            assert(v.sync(countSend) == 0);
+        }
+        assert(commits30s == 0u);
+        assert(v.committed.cx == kCxIdxSvs && v.committed.mx == kMxIdxSvs);
+        assert(v.committed.mc0.avg == kMc0Display120Avg && v.committed.mc0.peak == kMc0Display120Peak);
+    }
+
+    // 2. Single-E-core 64 MiB memcpy, P-core bursts, light load, and pre-EPSS fail-safe:
+    {
+        UncoreDemand d{};
+        // Pre-EPSS fail-safe stays tier 2.
+        d.perfValid = false;
+        assert(RscVoterCore::classifyCpuTier(d) == 2u);
+
+        d.perfValid = true;
+        // Single-E-core 64 MiB memcpy (eAvg=250‰, L3=1497.6 MHz, P idle) -> MUST hit tier 2!
+        d.eKHz = 1670400u; d.pKHz = 825600u; d.l3KHz = 1497600u;
+        d.eBusyPermille = 250u; d.pBusyPermille = 10u;
+        assert(RscVoterCore::classifyCpuTier(d) == 2u);
+
+        // Light activity -> tier 1.
+        d.eKHz = 1459200u; d.pKHz = 1555200u; d.l3KHz = 1267200u;
+        d.eBusyPermille = 200u; d.pBusyPermille = 50u;
+        assert(RscVoterCore::classifyCpuTier(d) == 1u);
+        d.eBusyPermille = 50u; d.pBusyPermille = 120u;
+        assert(RscVoterCore::classifyCpuTier(d) == 1u);
+
+        // Medium P-core load -> tier 2.
+        d.pKHz = 1747200u; d.l3KHz = 1497600u; d.pBusyPermille = 150u; d.eBusyPermille = 40u;
+        assert(RscVoterCore::classifyCpuTier(d) == 2u);
+        d.pKHz = 960000u; d.l3KHz = 960000u; d.pBusyPermille = 350u;
+        assert(RscVoterCore::classifyCpuTier(d) == 2u);
+
+        // Sustained 1+ P-core burst (>=220‰ @ >2.3 GHz) -> tier 3 immediately!
+        d.pKHz = 2400000u; d.l3KHz = 1689600u; d.pBusyPermille = 220u;
+        assert(RscVoterCore::classifyCpuTier(d) == 3u);
+        // Thermally capped heavy multi-core P load (>=600‰ @ 1.55 GHz) -> tier 3!
+        d.pKHz = 1555200u; d.l3KHz = 1267200u; d.pBusyPermille = 600u;
+        assert(RscVoterCore::classifyCpuTier(d) == 3u);
+    }
+
+    // 3. 60 Hz GPU DRV0 delegation (gpuGmuBwActive=true) vs gk-gmu-bw=0 fallback (false):
+    {
+        RscVoterCore v{};
+        v.init(makeConfig(), 8u, 9u, 1u, {kBcmMaxVote, kBcmMaxVote}, {kBcmMaxVote, kBcmMaxVote},
+               kAcvEnableMask, kStepAll, 60u, true);
+        UncoreDemand d{};
+        d.nowUs = 0ULL;
+        d.panelHz = 60u;
+        d.perfValid = true;
+        d.eKHz = 300000u; d.pKHz = 825600u; d.l3KHz = 960000u;
+        d.gpuLevel = 1u; d.gpuIfpcActive = true; d.gpuOobHeld = false;
+        d.gpuGmuBwActive = true;
+        v.updateDemand(d);
+        assert(v.sync([](const PlannedBatch &) { return 0; }) == 0);
+        assert(v.committed.mc0.avg == kMc0Display60Avg && v.committed.mc0.peak == kMc0Display60Peak);
+
+        // With gpuGmuBwActive=true: 60 Hz L1 IFPC OOB wakes and L2..L6 sweeps emit 0 DRV2 batches!
+        unsigned tx = 0u;
+        auto countSend = [&](const PlannedBatch &) -> int { ++tx; return 0; };
+        for (uint32_t lv : {1u, 2u, 4u, 5u, 6u, 1u}) {
+            d.nowUs += 100000ULL;
+            d.gpuLevel = lv;
+            d.gpuOobHeld = true;
+            v.updateDemand(d);
+            assert(v.sync(countSend) == 0);
+            d.nowUs += 100000ULL;
+            d.gpuLevel = 1u;
+            d.gpuOobHeld = false;
+            v.updateDemand(d);
+            assert(v.sync(countSend) == 0);
+        }
+        assert(tx == 0u);
+        assert(v.committed.mc0.peak == kMc0Display60Peak && v.committed.cx == kCxIdxSvs &&
+               v.committed.mx == kMxIdxSvs);
+
+        // With gpuGmuBwActive=false (gk-gmu-bw=0 kill-switch): exact legacy 3-tier DRV2 GPU votes!
+        d.gpuGmuBwActive = false;
+        d.gpuLevel = 1u; d.gpuOobHeld = true;
+        v.updateDemand(d);
+        assert(v.sync(countSend) == 0 && tx > 0u);
+        assert(v.committed.mc0.peak == mc0PeakVote(1804000u));
+
+        d.gpuLevel = 3u;
+        v.updateDemand(d);
+        assert(v.sync(countSend) == 0);
+        assert(v.committed.cx == kCxIdxSvsL1 && v.committed.mx == kMxIdxSvsL2);
+        assert(v.committed.mc0.peak == mc0PeakVote(6220000u) &&
+               v.committed.sh0.peak == sh0PeakVote(6220000u));
+
+        d.gpuLevel = 6u;
+        v.updateDemand(d);
+        assert(v.sync(countSend) == 0);
+        assert(v.committed.cx == kCxIdxNom && v.committed.mx == kMxIdxNomL1);
+        assert(v.committed.mc0.peak == mc0PeakVote(10944000u) &&
+               v.committed.sh0.peak == sh0PeakVote(10944000u));
+
+        d.gpuLevel = 1u; d.gpuOobHeld = false;
+        v.updateDemand(d);
+        assert(v.sync(countSend) == 0);
+        assert(v.committed.mc0.peak == kMc0Display60Peak && v.committed.cx == kCxIdxSvs &&
+               v.committed.mx == kMxIdxSvs);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -597,6 +757,7 @@ int main() {
     testConcurrentContention();
     testOrphanGdscPolicy();
     testPanelHzUpshiftFailureRollbackAndRetry();
+    testCalmIdleVsBurstAndGmuBwDelegation();
     printf("PASS gaokun_rsc_voter_host\n");
     return 0;
 }

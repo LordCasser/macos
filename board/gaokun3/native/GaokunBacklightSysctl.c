@@ -89,7 +89,7 @@ extern int gaokun_dcvs_read(char *, size_t);
 static int gaokun_dcvs_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     if(req->newptr)return EPERM;
-    char text[384];
+    char text[512];
     int n=gaokun_dcvs_read(text,sizeof(text));
     return gaokun_snapshot_out(req, text, sizeof(text), n);
 }
